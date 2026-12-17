@@ -12,6 +12,8 @@
  *   IEEE-754 sign bit preserved). Any non-default rounding mode, extreme or
  *   subnormal value, non-exact cancellation near zero, or midpoint boundary
  *   returns false so the caller falls back to the 80-bit software engine.
+ *   Keep FE_TONEAREST for the entire calculation. A rejected DD intermediate
+ *   carries a NaN error bound through subsequent operations to the store.
  */
 #ifndef LIBX87_CERT_H
 #define LIBX87_CERT_H
@@ -198,7 +200,7 @@ X87_CERT_INLINE double x87_cert_half_ulp_f32(float f)
 /* Certify that store_double(X_x87) == *out when |X_x87 - (hi + lo)| <= err. */
 X87_CERT_INLINE bool x87_cert_to_double(double hi, double lo, double err, double *out)
 {
-    if (!(err >= 0.0)) return false;
+    if (!x87_cert_round_nearest() || !(err >= 0.0)) return false;
     if (hi == 0.0 && lo == 0.0 && err == 0.0) {
         *out = hi;
         return true;
@@ -228,7 +230,7 @@ X87_CERT_INLINE bool x87_cert_dd_to_double(x87_cert_dd_t v, double *out)
 /* Certify that store_float(X_x87) == *out when |X_x87 - val| <= err. */
 X87_CERT_INLINE bool x87_cert_to_float(double val, double err, float *out)
 {
-    if (!(err >= 0.0)) return false;
+    if (!x87_cert_round_nearest() || !(err >= 0.0)) return false;
     if (val == 0.0 && err == 0.0) {
         *out = (float)val;
         return true;
@@ -253,15 +255,26 @@ X87_CERT_INLINE bool x87_cert_to_float(double val, double err, float *out)
 X87_CERT_INLINE bool x87_cert_dd_to_float(x87_cert_dd_t v, float *out)
 {
     if (!(v.err >= 0.0)) return false;
-    if (v.hi == 0.0 && v.lo == 0.0 && v.err == 0.0) {
-        *out = (float)v.hi;
-        return true;
-    }
     const x87_cert_pair_t r = x87_cert_renorm(v.hi, v.lo);
     return x87_cert_to_float(r.hi, fabs(r.lo) + v.err, out);
 }
 
 /* ── Certified double-double arithmetic mirroring 80-bit x87 ────────────── */
+
+/* Bounds can underflow along with a product or quotient. Reject unsafe
+ * operands before scaling, while we can still distinguish them from exact
+ * zero. A factor whose interval touches zero also has no certifiable sign
+ * when multiplied by zero. NaN propagates even through scaling by zero. */
+X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_rejected(void)
+{
+    return x87_cert_dd_make(0.0, 0.0, (double)NAN);
+}
+
+X87_CERT_INLINE bool x87_cert_dd_scale_safe(x87_cert_dd_t v)
+{
+    if (v.hi == 0.0) return v.lo == 0.0 && v.err == 0.0;
+    return x87_cert_input_safe(v.hi) && v.err >= 0.0 && fabs(v.hi) > fabs(v.lo) + v.err;
+}
 
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_exact(double a)
 {
@@ -275,6 +288,7 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_neg(x87_cert_dd_t a)
 
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul_f64(double a, double b)
 {
+    if (!x87_cert_input_safe(a) || !x87_cert_input_safe(b)) return x87_cert_dd_rejected();
     const x87_cert_pair_t p = x87_cert_two_prod(a, b);
     return x87_cert_dd_make(p.hi, p.lo, X87_CERT_U64_GUARD * fabs(p.hi));
 }
@@ -311,9 +325,10 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_sub_f64(x87_cert_dd_t a, double b)
     return x87_cert_dd_add_f64(a, -b);
 }
 
-/* Product of two x87_cert_dd values (caller ensures operands are within safe range). */
+/* Product of two x87_cert_dd values. */
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul(x87_cert_dd_t a, x87_cert_dd_t b)
 {
+    if (!x87_cert_dd_scale_safe(a) || !x87_cert_dd_scale_safe(b)) return x87_cert_dd_rejected();
     const x87_cert_pair_t p = x87_cert_two_prod(a.hi, b.hi);
     const double t0 = a.hi * b.lo;
     const double t1 = a.lo * b.hi;
@@ -330,6 +345,7 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul(x87_cert_dd_t a, x87_cert_dd_t b)
 
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul_by_f64(x87_cert_dd_t a, double b)
 {
+    if (!x87_cert_dd_scale_safe(a) || !x87_cert_input_safe(b)) return x87_cert_dd_rejected();
     const x87_cert_pair_t p = x87_cert_two_prod(a.hi, b);
     const double t = a.lo * b;
     const x87_cert_pair_t r = x87_cert_renorm(p.hi, p.lo + t);
@@ -341,6 +357,7 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul_by_f64(x87_cert_dd_t a, double b)
 /* Quotient a / b where b is an exact non-zero safe double. */
 static inline x87_cert_dd_t x87_cert_dd_div_f64(x87_cert_dd_t a, double b)
 {
+    if (!x87_cert_dd_scale_safe(a) || !x87_cert_input_safe(b) || b == 0.0) return x87_cert_dd_rejected();
     const double q_hi = a.hi / b;
     const double rem_hi = fma(-q_hi, b, a.hi);
     const double rem = rem_hi + a.lo;
@@ -355,6 +372,7 @@ static inline x87_cert_dd_t x87_cert_dd_div_f64(x87_cert_dd_t a, double b)
 /* 1.0 / b to ~106 bits (requires b != 0 and x87_cert_input_safe(b)). */
 static inline x87_cert_dd_t x87_cert_dd_recip_f64(double b)
 {
+    if (!x87_cert_input_safe(b) || b == 0.0) return x87_cert_dd_rejected();
     const double q_hi = 1.0 / b;
     const double rem = fma(-q_hi, b, 1.0);
     const double q_lo = rem / b;
@@ -367,9 +385,10 @@ static inline x87_cert_dd_t x87_cert_dd_recip_f64(double b)
 /* Certified num / den where den is a non-zero x87_cert_dd with den.err < 0.05 * |den.hi|. */
 static inline bool x87_cert_dd_div_scalar_by_dd(double num, x87_cert_dd_t den, x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     const double ad = fabs(den.hi);
     if (!x87_cert_input_safe(num) || !(ad >= X87_CERT_F64_IN_MIN && ad <= X87_CERT_F64_IN_MAX) ||
-        !(den.err >= 0.0) || den.err + fabs(den.lo) >= 0.05 * ad) {
+        !(den.err >= 0.0) || !(den.err + fabs(den.lo) < 0.05 * ad)) {
         return false;
     }
     const double q_hi = num / den.hi;
@@ -389,6 +408,7 @@ static inline bool x87_cert_dd_div_scalar_by_dd(double num, x87_cert_dd_t den, x
 /* Certified sqrt(a) for positive safe normal a with a.err < 0.25 * a.hi. */
 static inline bool x87_cert_dd_sqrt(x87_cert_dd_t a, x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     if (!(a.hi >= X87_CERT_F64_IN_MIN && a.hi <= X87_CERT_F64_IN_MAX) ||
         !(a.err >= 0.0) || a.err >= 0.25 * a.hi) {
         return false;
@@ -413,6 +433,7 @@ static inline bool x87_cert_dd_sqrt(x87_cert_dd_t a, x87_cert_dd_t *out)
 X87_CERT_INLINE bool x87_cert_dd_dot3_f32(float a0, float b0, float a1, float b1, float a2, float b2,
                                           x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     if (!x87_cert_input_safe_f32(a0) || !x87_cert_input_safe_f32(b0) ||
         !x87_cert_input_safe_f32(a1) || !x87_cert_input_safe_f32(b1) ||
         !x87_cert_input_safe_f32(a2) || !x87_cert_input_safe_f32(b2)) {
@@ -434,6 +455,7 @@ X87_CERT_INLINE bool x87_cert_dd_dot3_f32(float a0, float b0, float a1, float b1
 X87_CERT_INLINE bool x87_cert_dd_dot3(double a0, double b0, double a1, double b1, double a2, double b2,
                                       x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     if (!x87_cert_input_safe(a0) || !x87_cert_input_safe(b0) ||
         !x87_cert_input_safe(a1) || !x87_cert_input_safe(b1) ||
         !x87_cert_input_safe(a2) || !x87_cert_input_safe(b2)) {
@@ -457,6 +479,7 @@ X87_CERT_INLINE bool x87_cert_dd_dot4(double a0, double b0, double a1, double b1
                                       double a2, double b2, double a3, double b3,
                                       x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     if (!x87_cert_input_safe(a0) || !x87_cert_input_safe(b0) ||
         !x87_cert_input_safe(a1) || !x87_cert_input_safe(b1) ||
         !x87_cert_input_safe(a2) || !x87_cert_input_safe(b2) ||
@@ -506,6 +529,7 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dot_finish(const x87_cert_dot_t *sum, int
 static inline bool x87_cert_dd_dot_forward(const double *left, const double *right, int count,
                                            x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     if (count < 0 || count > X87_CERT_DOT_MAX_COUNT) return false;
     x87_cert_dot_t sum = {0.0, 0.0, 0.0};
     for (int i = 0; i < count; ++i) {
@@ -519,6 +543,7 @@ static inline bool x87_cert_dd_dot_forward(const double *left, const double *rig
 static inline bool x87_cert_dd_dot_backward(const double *left, const double *right, int count,
                                             x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     if (count < 0 || count > X87_CERT_DOT_MAX_COUNT) return false;
     x87_cert_dot_t sum = {0.0, 0.0, 0.0};
     for (int i = count - 1; i >= 0; --i) {
@@ -532,6 +557,7 @@ static inline bool x87_cert_dd_dot_backward(const double *left, const double *ri
 static inline bool x87_cert_dd_dot_indexed(const double *left, const double *right,
                                            const int *indices, int count, x87_cert_dd_t *out)
 {
+    if (!x87_cert_round_nearest()) return false;
     if (count < 0 || count > X87_CERT_DOT_MAX_COUNT) return false;
     x87_cert_dot_t sum = {0.0, 0.0, 0.0};
     for (int i = 0; i < count; ++i) {
@@ -570,9 +596,10 @@ X87_CERT_INLINE uint64x2_t x87_cert_neon_in_range(float64x2_t abs_x, double lo, 
 }
 
 /* 2-wide ARM64 NEON certified axpy pair: target[0..1] += source[0..1] * factor.
- * Caller guarantees x87_cert_round_nearest() && factor != 0.0 && x87_cert_input_safe(factor). */
+ * Caller guarantees factor != 0.0 && x87_cert_input_safe(factor). */
 X87_CERT_INLINE bool x87_cert_neon_add_scaled_pair(double *target, const double *source, float64x2_t fv)
 {
+    if (!x87_cert_round_nearest()) return false;
     const float64x2_t sv = vld1q_f64(source);
     const float64x2_t tv = vld1q_f64(target);
     const float64x2_t abs_s = vabsq_f64(sv);
@@ -615,6 +642,7 @@ X87_CERT_INLINE bool x87_cert_neon_add_scaled_pair(double *target, const double 
 /* 2-wide ARM64 NEON certified scale pair: row[0..1] *= recip. */
 X87_CERT_INLINE bool x87_cert_neon_scale_pair_by_dd(double *row, x87_cert_dd_t recip)
 {
+    if (!x87_cert_round_nearest() || !x87_cert_dd_scale_safe(recip)) return false;
     const float64x2_t vv = vld1q_f64(row);
     const float64x2_t abs_v = vabsq_f64(vv);
     const float64x2_t rhi_v = vdupq_n_f64(recip.hi);
@@ -710,9 +738,10 @@ X87_CERT_INLINE __m128d x87_cert_sse2_in_range(__m128d abs_x, double lo, double 
 }
 
 /* 2-wide x86-64 SSE2/FMA certified axpy pair: target[0..1] += source[0..1] * factor.
- * Caller guarantees x87_cert_round_nearest() && factor != 0.0 && x87_cert_input_safe(factor). */
+ * Caller guarantees factor != 0.0 && x87_cert_input_safe(factor). */
 X87_CERT_INLINE bool x87_cert_sse2_add_scaled_pair(double *target, const double *source, __m128d fv)
 {
+    if (!x87_cert_round_nearest()) return false;
     const __m128d sv = _mm_loadu_pd(source);
     const __m128d tv = _mm_loadu_pd(target);
     const __m128d abs_s = x87_cert_sse2_abs(sv);
@@ -758,6 +787,7 @@ X87_CERT_INLINE bool x87_cert_sse2_add_scaled_pair(double *target, const double 
 /* 2-wide x86-64 SSE2/FMA certified scale pair: row[0..1] *= recip. */
 X87_CERT_INLINE bool x87_cert_sse2_scale_pair_by_dd(double *row, x87_cert_dd_t recip)
 {
+    if (!x87_cert_round_nearest() || !x87_cert_dd_scale_safe(recip)) return false;
     const __m128d vv = _mm_loadu_pd(row);
     const __m128d abs_v = x87_cert_sse2_abs(vv);
     const __m128d rhi_v = _mm_set1_pd(recip.hi);

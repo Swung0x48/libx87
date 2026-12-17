@@ -89,12 +89,60 @@ static int check_rounding_guard(void)
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         if (fesetround(modes[i]) != 0 || fegetround() != modes[i]) continue;
         const bool expected = (modes[i] == FE_TONEAREST);
-        if (x87_cert_round_nearest() != expected) {
+        double d = 0.0;
+        float f = 0.0f;
+        const x87_cert_dd_t zero = x87_cert_dd_exact(-0.0);
+        if (x87_cert_round_nearest() != expected ||
+            x87_cert_to_double(1.0, 0.0, ldexp(1.0, -60), &d) != expected ||
+            x87_cert_to_float(1.0, ldexp(1.0, -60), &f) != expected ||
+            x87_cert_dd_to_double(zero, &d) != expected ||
+            x87_cert_dd_to_float(zero, &f) != expected) {
             fprintf(stderr, "FAIL cert_round_nearest for mode %d\n", modes[i]);
             ++failures;
         }
     }
     fesetround(saved);
+    return failures;
+}
+
+static int check_intermediate_bounds(void)
+{
+    double d;
+    float f;
+    int failures = 0;
+    const double a = ldexp(1.0, -400), b = ldexp(1.0, 400);
+    const x87_cert_dd_t square = x87_cert_dd_mul_f64(a, a);
+    const x87_cert_dd_t tiny = x87_cert_dd_div_f64(square, b);
+    const x87_cert_dd_t recovered = x87_cert_dd_div_f64(tiny, a);
+    failures += x87_cert_dd_to_double(recovered, &d) && d != a * a;
+    /* A rejected intermediate must survive further addition and zero scaling. */
+    const x87_cert_dd_t rejected = x87_cert_dd_add_f64(tiny, 1.0);
+    failures += x87_cert_dd_to_double(rejected, &d);
+    failures += x87_cert_dd_to_float(x87_cert_dd_mul_by_f64(rejected, 0.0), &f);
+#if X87_CERT_NEON || X87_CERT_SSE2
+    double zeros[2] = {0.0, -0.0};
+#if X87_CERT_NEON
+    failures += x87_cert_neon_scale_pair_by_dd(zeros, tiny);
+#else
+    failures += x87_cert_sse2_scale_pair_by_dd(zeros, tiny);
+#endif
+    failures += !same_f64_bits(zeros[0], 0.0) || !same_f64_bits(zeros[1], -0.0);
+#endif
+    failures += x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(
+        x87_cert_dd_mul_by_f64(square, a), b), &d) && d != a * a;
+    failures += x87_cert_dd_to_double(x87_cert_dd_mul(
+        x87_cert_dd_mul(square, x87_cert_dd_exact(a)), x87_cert_dd_exact(b)), &d) && d != a * a;
+
+    /* The x87 sum rounds to 1, but the DD approximation is slightly larger. */
+    const x87_cert_dd_t one = x87_cert_dd_exact(1.0);
+    const x87_cert_dd_t diff = x87_cert_dd_sub(one, x87_cert_dd_add_f64(one, ldexp(1.0, -65)));
+    const x87_cert_dd_t z = x87_cert_dd_mul_by_f64(diff, 0.0);
+    failures += x87_cert_dd_to_double(z, &d) && !same_f64_bits(d, 0.0);
+    failures += x87_cert_dd_to_float(z, &f) && !same_f32_bits(f, 0.0f);
+    failures += x87_cert_dd_to_double(x87_cert_dd_mul(x87_cert_dd_exact(0.0), diff), &d)
+                && !same_f64_bits(d, 0.0);
+    failures += !x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(one, -0.0), &d)
+                || !same_f64_bits(d, -0.0);
     return failures;
 }
 
@@ -264,6 +312,7 @@ int main(void)
 {
     int failures = 0;
     failures += check_rounding_guard();
+    failures += check_intermediate_bounds();
     failures += check_certified_ops();
     if (failures != 0) {
         fprintf(stderr, "test_cert: %d failure(s)\n", failures);
