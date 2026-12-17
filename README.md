@@ -35,7 +35,11 @@ struct tail padding is never serialized.
   - **Stateful context API (`x87_state_t`)**: owns precision, rounding,
     accumulated 6-bit IEEE-754/x87 exception flags (`INVALID`, `DENORMAL`,
     `DIVBYZERO`, `OVERFLOW`, `UNDERFLOW`, `INEXACT`), quiet vs. signaling
-    comparisons, and optional 32-bit x86 hardware x87 execution.
+    comparisons, and optional 32-bit x86 hardware x87 execution. When native
+    execution is enabled, instructions executed in hardware update the hardware
+    status word only. `x87_state_get_exceptions` reports software exceptions,
+    including those from operations that fall back to software. Use
+    `x87_state_init` for complete software exception tracking.
 - **Certified hardware fast paths** in `<libx87/cert.h>`: rigorous
   double-double error bounds (scalar + ARM64 NEON + x86-64 SSE2/FMA) that
   accept a hardware binary64/binary32 result only when the entire error interval
@@ -90,11 +94,20 @@ Consume via `add_subdirectory`, `FetchContent` (`GIT_TAG c`),
 `find_package(libx87 CONFIG REQUIRED)`, or `pkg-config libx87`, and link against
 `libx87::x87`.
 
+Keep the host rounding mode at `FE_TONEAREST` throughout certified calculations.
+If a store or vector operation returns `false`, recompute the expression with
+the software engine. Unsafe intermediate products and quotients propagate
+a rejected error bound, including when later operations would rescale them.
+
 When using `<libx87/cert.h>`, compile the consumer translation unit with unfused
 IEEE-754 arithmetic (`-ffp-contract=off -fno-fast-math` on GCC/Clang,
 `/fp:strict` on MSVC; avoid `-frounding-math` on LLVM).
 
 ## Accuracy & Performance
+
+The measurements below are from `a51fd82`, before the switch to integer
+estimates for square roots and reciprocals. The current software paths avoid
+changing the host floating-point exception flags during those estimates.
 
 - **Accuracy**: Differentially verified against Bochs SoftFloat3e (`main`
   branch) with **0 bit/flag failures** across all 12 `(PC × RC)` combinations
