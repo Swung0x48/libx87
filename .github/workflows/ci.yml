@@ -17,12 +17,13 @@ jobs:
             os: ubuntu-latest
             cmake_args: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
             build_type: Release
-          - name: linux-clang-asan
+          - name: linux-clang-asan-fma
             os: ubuntu-latest
             cmake_args: >-
               -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
               -DLIBX87_ENABLE_LTO=OFF
-              -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+              -DCMAKE_C_FLAGS="-mfma -fsanitize=address,undefined -fno-omit-frame-pointer"
+              -DCMAKE_CXX_FLAGS="-mfma -fsanitize=address,undefined -fno-omit-frame-pointer"
               -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
             build_type: Debug
           - name: macos-arm64
@@ -52,3 +53,29 @@ jobs:
         run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
       - name: Install
         run: cmake --install build --config ${{ matrix.build_type }} --prefix "${{ runner.temp }}/libx87"
+      - name: Verify find_package consumer
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/consumer"
+          cat > "${{ runner.temp }}/consumer/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(libx87_consumer LANGUAGES C)
+          find_package(libx87 CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE libx87::x87)
+          EOF
+          cat > "${{ runner.temp }}/consumer/main.c" <<'EOF'
+          #include <libx87/x87.h>
+          #include <libx87/cert.h>
+          int main(void) {
+              x87_ctx_t ctx = x87_ctx_default();
+              double r = x87_to_f64(ctx, x87_sqrt(ctx, x87_from_i32(4)));
+              return (r == 2.0) ? 0 : 1;
+          }
+          EOF
+          cmake -S "${{ runner.temp }}/consumer" -B "${{ runner.temp }}/consumer/build" \
+            ${{ matrix.cmake_args }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_PREFIX_PATH="${{ runner.temp }}/libx87"
+          cmake --build "${{ runner.temp }}/consumer/build" --config ${{ matrix.build_type }}
+          "${{ runner.temp }}/consumer/build/consumer" || "${{ runner.temp }}/consumer/build/${{ matrix.build_type }}/consumer.exe"

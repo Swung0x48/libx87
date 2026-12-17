@@ -11,6 +11,7 @@ int main()
     const x87_ctx_t ctx = x87_ctx_default();
     const x87_float80_t q = x87_div(ctx, x87_from_i32(1), x87_from_i32(4));
     if (x87_to_f64(ctx, q) != 0.25) return 1;
+    if (x87_to_f64(ctx, x87_sqrt(ctx, x87_from_i32(4))) != 2.0) return 1;
 
     x87_state_t st;
     x87_state_init(&st, X87_PREC_64, X87_ROUND_NEAREST);

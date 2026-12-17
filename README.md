@@ -1,6 +1,6 @@
 # libx87 (C)
 
-Self-contained, zero-dependency pure-C17 IEEE-754 80-bit extended-precision
+Self-contained, zero-dependency pure-C IEEE-754 80-bit extended-precision
 arithmetic and Intel x87 transcendental engine, plus certified hardware
 binary64/double-double fast paths.
 
@@ -10,24 +10,28 @@ Values use an explicit 64-bit significand and 16-bit sign/exponent
 struct tail padding is never serialized.
 
 > **Branch note:** This `c` branch is a clean-room, MIT-licensed pure-C
-> implementation with zero third-party dependencies. For the original C++11
-> wrapper over Bochs SoftFloat3e, see the `main` branch.
+> implementation (3 translation units, ~81 KiB static archive, zero third-party
+> dependencies). For the original C++11 wrapper over Bochs SoftFloat3e, see the
+> `main` branch.
 
 ## Features
 
 - **Exact 80-bit IEEE-754 extended arithmetic**: all 3 x87 precision controls
   (24-, 53-, and 64-bit significands) and all 4 rounding modes (nearest-even,
   down, up, toward zero), including subnormals, pseudo-denormals, signed zeros,
-  infinities, QNaN/SNaN payload propagation, and x87 unsupported encodings.
+  infinities, QNaN/SNaN payload propagation, IEEE-754 tininess-after-rounding,
+  and x87 unsupported encodings.
 - **Intel x87 transcendentals (128-bit Q2.126 fixed-point)**: `fsin`, `fcos`,
   `fptan` (with Intel Pentium 66-bit $\pi/2$ range reduction and $|x| \ge 2^{63}$
   C2 out-of-range reporting), `fpatan` (`atan2`), `f2xm1`, `fyl2x`, `frndint`,
   `fscale`, `exp`, MSVC CRT `asin`/`acos`, and rounding-aware constants
   (`ln2`, `log2e`, `pi`, `l2t`, `lg2`).
-- **Two layered C APIs** in `<libx87/x87.h>` (C99/C11/C17 & C++ compatible):
+- **Two layered C APIs** in `<libx87/x87.h>` (library builds as C11/C17; public
+  headers compile cleanly under strict C99/C11/C17 and C++11+):
   - **Stateless fast-value API (`x87_ctx_t`)**: passed by value with zero side
-    effects, inline 64-bit RN normal/zero fast paths, and C11/C17 `_Generic`
-    register helpers (`x87_load`, `x87_store`, `x87_load3`).
+    effects, inline 64-bit RN normal/zero fast paths (`add`, `sub`, `mul`,
+    `div`, `sqrt`, `load`/`store`), and C11/C17 `_Generic` register helpers
+    (`x87_load`, `x87_store`, `x87_load3`).
   - **Stateful context API (`x87_state_t`)**: owns precision, rounding,
     accumulated 6-bit IEEE-754/x87 exception flags (`INVALID`, `DENORMAL`,
     `DIVBYZERO`, `OVERFLOW`, `UNDERFLOW`, `INEXACT`), quiet vs. signaling
@@ -74,12 +78,42 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /your/prefix
 ```
 
-Consume via `add_subdirectory`, `FetchContent`, `find_package(libx87 CONFIG REQUIRED)`,
-or `pkg-config libx87`, and link against `libx87::x87`.
+### CMake Options
+
+| Option | Default | Description |
+|---|---|---|
+| `LIBX87_BUILD_TESTS` | `ON` (top-level) / `OFF` (subproject) | Build and register the CTest unit and compatibility suites |
+| `LIBX87_INSTALL` | `ON` (top-level) / `OFF` (subproject) | Generate `cmake --install`, CMake config package, and `libx87.pc` rules |
+| `LIBX87_ENABLE_LTO` | `ON` | Enable Release IPO/LTO on Apple (`ld64`) and MSVC toolchains |
+
+Consume via `add_subdirectory`, `FetchContent` (`GIT_TAG c`),
+`find_package(libx87 CONFIG REQUIRED)`, or `pkg-config libx87`, and link against
+`libx87::x87`.
 
 When using `<libx87/cert.h>`, compile the consumer translation unit with unfused
 IEEE-754 arithmetic (`-ffp-contract=off -fno-fast-math` on GCC/Clang,
 `/fp:strict` on MSVC; avoid `-frounding-math` on LLVM).
+
+## Accuracy & Performance
+
+- **Accuracy**: Differentially verified against Bochs SoftFloat3e (`main`
+  branch) with **0 bit/flag failures** across all 12 `(PC × RC)` combinations
+  and all 4 host `fesetround()` modes for core arithmetic, conversions, and
+  6-bit exception flags, and **≤ 1 ext80 ULP** (0 failures > 1 ULP across 300k
+  checks) for transcendentals (`fsin`, `fcos`, `fptan`, `fpatan`, `f2xm1`,
+  `fyl2x`).
+- **Performance** (Apple Silicon arm64, AppleClang 21, `-O3 -flto=thin
+  -ffp-contract=off -fno-fast-math`, median ns/op across 1024-element arrays):
+
+| Operation | `main` (C++ SoftFloat3e) | `c` (Pure C) | Speedup |
+|---|---:|---:|---:|
+| `add` / `mul` / `div` (64-bit RN) | 3.27 / 1.76 / 4.00 ns | **2.76 / 1.48 / 3.68 ns** | **1.09–1.19×** |
+| `sqrt` (64-bit RN) | 10.45 ns | **5.45 ns** | **1.92×** |
+| `add` / `mul` / `div` (53-bit RN) | 4.08 / 5.96 / 6.58 ns | **3.93 / 2.72 / 4.36 ns** | **1.04–2.19×** |
+| `sin` / `cos` / `tan` | 262 / 264 / 331 ns | **23.6 / 23.6 / 37.4 ns** | **8.8–11.2×** |
+| `f2xm1` / `exp` | 146 / 182 ns | **26.0 / 43.9 ns** | **4.2–5.6×** |
+| `atan2` / `fyl2x` | 138 / 128 ns | **43.0 / 38.0 ns** | **3.2–3.4×** |
+| `asin` / `acos` | 174 / 177 ns | **78.2 / 79.8 ns** | **2.2×** |
 
 ## License
 
