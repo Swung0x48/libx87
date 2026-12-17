@@ -145,54 +145,43 @@ double x87_state_store_f64_slow(x87_state_t *st, x87_float80_t a)
 }
 
 #if defined(_MSC_VER) && defined(_M_IX86)
-/* These naked cdecl helpers have no frame pointer. Both read bytes at
- * [esp+4], which MSVC cannot recognize as a use of the named parameter.
- * Keep the bodies assembly-only so the full ext80 value stays in ST(0). */
+/* A C return under /fp:strict rounds ST(0) to the declared scalar type.
+ * Load the ten-byte prefix of the by-value argument directly and return
+ * without a C epilogue. The cdecl stack starts with the return address
+ * and the state pointer, followed by the significand and sign/exponent. */
+#include <stddef.h>
+typedef char x87_check_st0_layout[offsetof(x87_float80_t, sig) == 0 &&
+                                 offsetof(x87_float80_t, se) == 8 ? 1 : -1];
+
 #pragma warning(push)
 #pragma warning(disable: 4100)
-static __declspec(naked) double __cdecl x87_st0_return_f64(const uint8_t *bytes)
+__declspec(naked) float __cdecl x87_state_return_f32(x87_state_t *st, x87_float80_t a)
 {
     __asm {
-        mov eax, [esp+4]
-        fld tbyte ptr [eax]
+        fld tbyte ptr [esp+8]
         ret
     }
 }
 
-static __declspec(naked) float __cdecl x87_st0_return_f32(const uint8_t *bytes)
+__declspec(naked) double __cdecl x87_state_return_f64(x87_state_t *st, x87_float80_t a)
 {
     __asm {
-        mov eax, [esp+4]
-        fld tbyte ptr [eax]
+        fld tbyte ptr [esp+8]
         ret
     }
 }
 #pragma warning(pop)
-#endif
-
+#else
 float x87_state_return_f32(x87_state_t *st, x87_float80_t a)
 {
-#if defined(_MSC_VER) && defined(_M_IX86)
-    (void)st;
-    uint8_t bytes[10];
-    x87_to_bytes(a, bytes);
-    return x87_st0_return_f32(bytes);
-#else
     return x87_state_store_f32(st, a);
-#endif
 }
 
 double x87_state_return_f64(x87_state_t *st, x87_float80_t a)
 {
-#if defined(_MSC_VER) && defined(_M_IX86)
-    (void)st;
-    uint8_t bytes[10];
-    x87_to_bytes(a, bytes);
-    return x87_st0_return_f64(bytes);
-#else
     return x87_state_store_f64(st, a);
-#endif
 }
+#endif
 
 /* ── Core arithmetic & transcendentals ──────────────────────────────────── */
 

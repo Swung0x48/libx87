@@ -40,6 +40,37 @@ static int check_exp_limits(void)
     return failures;
 }
 
+#if defined(_MSC_VER) && defined(_M_IX86)
+/* Capture ST(0) before the caller can narrow it to float or double. */
+static int check_extended_return(void)
+{
+    x87_state_t context;
+    const x87_float80_t value = x87_from_bits(0xbfffu, UINT64_C(0x8000000000000001));
+    volatile uint8_t single[10], wide[10];
+    x87_state_init(&context, X87_PREC_64, X87_ROUND_NEAREST);
+    __asm {
+        lea ecx, value
+        push dword ptr [ecx+12]
+        push dword ptr [ecx+8]
+        push dword ptr [ecx+4]
+        push dword ptr [ecx]
+        lea eax, context
+        push eax
+        call x87_state_return_f32
+        fstp tbyte ptr [single]
+        call x87_state_return_f64
+        fstp tbyte ptr [wide]
+        add esp, 20
+    }
+    uint8_t expected[10];
+    x87_to_bytes(value, expected);
+    for (int i = 0; i < 10; ++i) {
+        if (single[i] != expected[i] || wide[i] != expected[i]) return 1;
+    }
+    return 0;
+}
+#endif
+
 int main(void)
 {
     int failures = 0;
@@ -122,6 +153,9 @@ int main(void)
     failures += !isnan(x87_multiply_float(0.0f, INFINITY));
     failures += !eq80(x87_state_exp(&st, zero), one);
     failures += check_exp_limits();
+#if defined(_MSC_VER) && defined(_M_IX86)
+    failures += check_extended_return();
+#endif
 
     /* Hardware control word enter/leave round-trip */
     const uint16_t saved = x87_hw_enter_extended();
