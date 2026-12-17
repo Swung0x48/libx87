@@ -33,7 +33,7 @@ struct tail padding is never serialized.
     `DIVBYZERO`, `OVERFLOW`, `UNDERFLOW`, `INEXACT`), quiet vs. signaling
     comparisons, and optional 32-bit x86 hardware x87 execution.
 - **Certified hardware fast paths** in `<libx87/cert.h>`: rigorous
-  double-double error bounds (scalar + ARM64 NEON + SSE2 rounding check) that
+  double-double error bounds (scalar + ARM64 NEON + x86-64 SSE2/FMA) that
   accept a hardware binary64/binary32 result only when the entire error interval
   lies strictly clear of rounding midpoints, guaranteeing 0-ULP identity with
   the 80-bit engine.

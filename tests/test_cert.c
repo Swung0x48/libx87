@@ -223,6 +223,38 @@ static int check_certified_ops(void)
                 }
             }
         }
+#elif X87_CERT_SSE2
+        const double fac = rng_wide();
+        if (fac != 0.0 && x87_cert_input_safe(fac)) {
+            double pair_t[2] = { dst[0], dst[1] };
+            const double orig_t[2] = { dst[0], dst[1] };
+            const double pair_s[2] = { left[0], left[1] };
+            if (x87_cert_sse2_add_scaled_pair(pair_t, pair_s, _mm_set1_pd(fac))) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    const double exp = x87_to_f64(ctx,
+                        x87_add(ctx, x87_mul(ctx, x87_load(pair_s[lane]), x87_load(fac)),
+                                x87_load(orig_t[lane])));
+                    if (!same_f64_bits(pair_t[lane], exp)) {
+                        fprintf(stderr, "FAIL cert sse2_add_scaled_pair\n");
+                        return 1;
+                    }
+                }
+            }
+
+            const x87_cert_dd_t recip = x87_cert_dd_recip_f64(fac);
+            double row[2] = { right[0], right[1] };
+            const double orig_r[2] = { right[0], right[1] };
+            if (x87_cert_sse2_scale_pair_by_dd(row, recip)) {
+                const x87_float80_t xr = x87_div(ctx, x87_load(1.0), x87_load(fac));
+                for (int lane = 0; lane < 2; ++lane) {
+                    const double exp = x87_to_f64(ctx, x87_mul(ctx, x87_load(orig_r[lane]), xr));
+                    if (!same_f64_bits(row[lane], exp)) {
+                        fprintf(stderr, "FAIL cert sse2_scale_pair_by_dd\n");
+                        return 1;
+                    }
+                }
+            }
+        }
 #endif
     }
     return 0;

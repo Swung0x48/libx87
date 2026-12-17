@@ -46,9 +46,16 @@ extern "C" {
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
+#if defined(__FMA__)
+#include <immintrin.h>
+#define X87_CERT_SSE2_FMA 1
+#else
+#define X87_CERT_SSE2_FMA 0
+#endif
 #define X87_CERT_SSE2 1
 #else
 #define X87_CERT_SSE2 0
+#define X87_CERT_SSE2_FMA 0
 #endif
 
 /* Strictly greater than 2^-64 (~5.42101e-20) and 2^-53 (~1.11022e-16). */
@@ -642,6 +649,150 @@ X87_CERT_INLINE bool x87_cert_neon_scale_pair_by_dd(double *row, x87_cert_dd_t r
     const uint64x2_t c_ok = vcltq_f64(vaddq_f64(vabsq_f64(res_lo), err), limit);
     if (x87_cert_neon_all(vorrq_u64(v_zero, vandq_u64(v_ok, vandq_u64(r_ok, c_ok))))) {
         vst1q_f64(row, vbslq_f64(v_zero, p_hi, res_hi));
+        return true;
+    }
+    return false;
+}
+#endif
+
+#if X87_CERT_SSE2
+/* True if every lane of the comparison mask is set. */
+X87_CERT_INLINE bool x87_cert_sse2_all(__m128d mask)
+{
+    return _mm_movemask_pd(mask) == 3;
+}
+
+X87_CERT_INLINE __m128d x87_cert_sse2_abs(__m128d x)
+{
+    return _mm_andnot_pd(_mm_set1_pd(-0.0), x);
+}
+
+/* Exact TwoProd residual (a * b - p_hi) in SSE2 (FMA3 when available, else Dekker split). */
+X87_CERT_INLINE __m128d x87_cert_sse2_two_prod_lo(__m128d a, __m128d b, __m128d p_hi)
+{
+#if X87_CERT_SSE2_FMA
+    return _mm_fmsub_pd(a, b, p_hi);
+#else
+    const __m128d split = _mm_set1_pd(134217729.0); /* 2^27 + 1 */
+    const __m128d ca = _mm_mul_pd(split, a);
+    const __m128d a_hi = _mm_sub_pd(ca, _mm_sub_pd(ca, a));
+    const __m128d a_lo = _mm_sub_pd(a, a_hi);
+    const __m128d cb = _mm_mul_pd(split, b);
+    const __m128d b_hi = _mm_sub_pd(cb, _mm_sub_pd(cb, b));
+    const __m128d b_lo = _mm_sub_pd(b, b_hi);
+    const __m128d r0 = _mm_sub_pd(_mm_mul_pd(a_hi, b_hi), p_hi);
+    const __m128d r1 = _mm_add_pd(r0, _mm_mul_pd(a_hi, b_lo));
+    const __m128d r2 = _mm_add_pd(r1, _mm_mul_pd(a_lo, b_hi));
+    return _mm_add_pd(r2, _mm_mul_pd(a_lo, b_lo));
+#endif
+}
+
+/* Lane-wise x87_cert_half_ulp_f64(abs_value) * X87_CERT_MIDPOINT_SAFETY in pure SSE2. */
+X87_CERT_INLINE __m128d x87_cert_sse2_midpoint_limit(__m128d abs_value)
+{
+    const __m128i bits = _mm_castpd_si128(abs_value);
+    const __m128i exp_b = _mm_and_si128(bits, _mm_set1_epi64x((long long)UINT64_C(0x7ff0000000000000)));
+    const __m128i frac = _mm_and_si128(bits, _mm_set1_epi64x((long long)UINT64_C(0x000fffffffffffff)));
+    const __m128i eq32 = _mm_cmpeq_epi32(frac, _mm_setzero_si128());
+    const __m128i is_pow2 = _mm_and_si128(eq32, _mm_shuffle_epi32(eq32, _MM_SHUFFLE(2, 3, 0, 1)));
+    const __m128i shift = _mm_add_epi64(
+        _mm_set1_epi64x((long long)(UINT64_C(53) << 52)),
+        _mm_and_si128(is_pow2, _mm_set1_epi64x((long long)(UINT64_C(1) << 52))));
+    return _mm_mul_pd(_mm_castsi128_pd(_mm_sub_epi64(exp_b, shift)),
+                      _mm_set1_pd(X87_CERT_MIDPOINT_SAFETY));
+}
+
+/* Lane-wise lo <= |x| <= hi. */
+X87_CERT_INLINE __m128d x87_cert_sse2_in_range(__m128d abs_x, double lo, double hi)
+{
+    return _mm_and_pd(_mm_cmpge_pd(abs_x, _mm_set1_pd(lo)),
+                      _mm_cmple_pd(abs_x, _mm_set1_pd(hi)));
+}
+
+/* 2-wide x86-64 SSE2/FMA certified axpy pair: target[0..1] += source[0..1] * factor.
+ * Caller guarantees x87_cert_round_nearest() && factor != 0.0 && x87_cert_input_safe(factor). */
+X87_CERT_INLINE bool x87_cert_sse2_add_scaled_pair(double *target, const double *source, __m128d fv)
+{
+    const __m128d sv = _mm_loadu_pd(source);
+    const __m128d tv = _mm_loadu_pd(target);
+    const __m128d abs_s = x87_cert_sse2_abs(sv);
+    const __m128d abs_t = x87_cert_sse2_abs(tv);
+    const __m128d t_ok = _mm_cmple_pd(abs_t, _mm_set1_pd(1.0e280));
+    const __m128d p_hi = _mm_mul_pd(sv, fv);
+    const __m128d s_hi = _mm_add_pd(p_hi, tv);
+
+    const __m128d s_zero = _mm_cmpeq_pd(sv, _mm_setzero_pd());
+    if (x87_cert_sse2_all(_mm_and_pd(s_zero, t_ok))) {
+        _mm_storeu_pd(target, s_hi);
+        return true;
+    }
+
+    const __m128d p_lo = x87_cert_sse2_two_prod_lo(sv, fv, p_hi);
+    const __m128d s_bb = _mm_sub_pd(s_hi, p_hi);
+    const __m128d s_lo = _mm_add_pd(_mm_sub_pd(p_hi, _mm_sub_pd(s_hi, s_bb)),
+                                    _mm_sub_pd(tv, s_bb));
+    const __m128d lo = _mm_add_pd(s_lo, p_lo);
+    const __m128d r_hi = _mm_add_pd(s_hi, lo);
+    const __m128d r_lo = _mm_sub_pd(lo, _mm_sub_pd(r_hi, s_hi));
+
+    const __m128d abs_r = x87_cert_sse2_abs(r_hi);
+    const __m128d err = _mm_add_pd(
+        _mm_mul_pd(_mm_set1_pd(2.01 * X87_CERT_U64_GUARD),
+                   _mm_add_pd(x87_cert_sse2_abs(p_hi), x87_cert_sse2_abs(s_hi))),
+        _mm_mul_pd(_mm_set1_pd(1.01 * X87_CERT_U53_GUARD),
+                   _mm_add_pd(x87_cert_sse2_abs(s_lo), x87_cert_sse2_abs(p_lo))));
+    const __m128d limit = x87_cert_sse2_midpoint_limit(abs_r);
+
+    const __m128d s_nz_ok = x87_cert_sse2_in_range(abs_s, X87_CERT_F64_IN_MIN, X87_CERT_F64_IN_MAX);
+    const __m128d r_ok = x87_cert_sse2_in_range(abs_r, X87_CERT_F64_MIN, X87_CERT_F64_MAX);
+    const __m128d c_ok = _mm_cmplt_pd(_mm_add_pd(x87_cert_sse2_abs(r_lo), err), limit);
+    const __m128d lane_ok = _mm_or_pd(s_zero, _mm_and_pd(s_nz_ok, _mm_and_pd(r_ok, c_ok)));
+    if (x87_cert_sse2_all(_mm_and_pd(t_ok, lane_ok))) {
+        const __m128d out = _mm_or_pd(_mm_and_pd(s_zero, s_hi), _mm_andnot_pd(s_zero, r_hi));
+        _mm_storeu_pd(target, out);
+        return true;
+    }
+    return false;
+}
+
+/* 2-wide x86-64 SSE2/FMA certified scale pair: row[0..1] *= recip. */
+X87_CERT_INLINE bool x87_cert_sse2_scale_pair_by_dd(double *row, x87_cert_dd_t recip)
+{
+    const __m128d vv = _mm_loadu_pd(row);
+    const __m128d abs_v = x87_cert_sse2_abs(vv);
+    const __m128d rhi_v = _mm_set1_pd(recip.hi);
+    const __m128d p_hi = _mm_mul_pd(rhi_v, vv);
+    const __m128d v_zero = _mm_cmpeq_pd(vv, _mm_setzero_pd());
+
+    if (x87_cert_sse2_all(v_zero)) {
+        _mm_storeu_pd(row, p_hi);
+        return true;
+    }
+
+    const __m128d rlo_v = _mm_set1_pd(recip.lo);
+    const __m128d p_lo = x87_cert_sse2_two_prod_lo(rhi_v, vv, p_hi);
+    const __m128d t = _mm_mul_pd(rlo_v, vv);
+    const __m128d lo = _mm_add_pd(p_lo, t);
+    const __m128d res_hi = _mm_add_pd(p_hi, lo);
+    const __m128d res_bb = _mm_sub_pd(res_hi, p_hi);
+    const __m128d res_lo = _mm_add_pd(_mm_sub_pd(p_hi, _mm_sub_pd(res_hi, res_bb)),
+                                      _mm_sub_pd(lo, res_bb));
+
+    const __m128d abs_res = x87_cert_sse2_abs(res_hi);
+    const __m128d approx = _mm_mul_pd(_mm_set1_pd(2.0 * X87_CERT_U53_GUARD),
+                                      _mm_add_pd(x87_cert_sse2_abs(p_lo), x87_cert_sse2_abs(t)));
+    const __m128d err = _mm_mul_pd(
+        _mm_add_pd(_mm_add_pd(_mm_mul_pd(_mm_set1_pd(recip.err), abs_v), approx),
+                   _mm_mul_pd(_mm_set1_pd(X87_CERT_U64_GUARD), abs_res)),
+        _mm_set1_pd(1.0 + 1.0e-12));
+    const __m128d limit = x87_cert_sse2_midpoint_limit(abs_res);
+
+    const __m128d v_ok = x87_cert_sse2_in_range(abs_v, X87_CERT_F64_IN_MIN, X87_CERT_F64_IN_MAX);
+    const __m128d r_ok = x87_cert_sse2_in_range(abs_res, X87_CERT_F64_MIN, X87_CERT_F64_MAX);
+    const __m128d c_ok = _mm_cmplt_pd(_mm_add_pd(x87_cert_sse2_abs(res_lo), err), limit);
+    if (x87_cert_sse2_all(_mm_or_pd(v_zero, _mm_and_pd(v_ok, _mm_and_pd(r_ok, c_ok))))) {
+        const __m128d out = _mm_or_pd(_mm_and_pd(v_zero, p_hi), _mm_andnot_pd(v_zero, res_hi));
+        _mm_storeu_pd(row, out);
         return true;
     }
     return false;
