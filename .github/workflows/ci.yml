@@ -1,0 +1,54 @@
+name: C tests
+
+on:
+  push:
+    branches: [c]
+  pull_request:
+    branches: [c]
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-gcc
+            os: ubuntu-latest
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+            build_type: Release
+          - name: linux-clang-asan
+            os: ubuntu-latest
+            cmake_args: >-
+              -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+              -DLIBX87_ENABLE_LTO=OFF
+              -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+            build_type: Debug
+          - name: macos-arm64
+            os: macos-latest
+            cmake_args: ""
+            build_type: Release
+          - name: windows-x64
+            os: windows-latest
+            cmake_args: -A x64
+            build_type: Release
+          - name: windows-win32
+            os: windows-latest
+            cmake_args: -A Win32
+            build_type: Release
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >-
+          cmake -S . -B build ${{ matrix.cmake_args }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DLIBX87_BUILD_TESTS=ON -DLIBX87_INSTALL=ON
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
+      - name: Install
+        run: cmake --install build --config ${{ matrix.build_type }} --prefix "${{ runner.temp }}/libx87"
