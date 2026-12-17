@@ -51,6 +51,11 @@ int main(void)
     const x87_float80_t one = x87_state_load_i32(&st, 1);
     const x87_float80_t three = x87_state_load_i32(&st, 3);
 
+    /* Exercise both ST(0) return helpers on MSVC Win32 and their portable fallbacks. */
+    failures += x87_state_return_f32(&st, x87_from_f32(-1.25f)) != -1.25f;
+    failures += x87_state_return_f64(&st, x87_from_f64(1.0000000000000002)) != 1.0000000000000002;
+    failures += x87_state_get_exceptions(&st) != 0u;
+
     /* Division by zero sets DIVBYZERO on st only, not on other */
     const x87_float80_t inf = x87_state_div(&st, one, zero);
     failures += (inf.se != 0x7fffu || inf.sig != UINT64_C(0x8000000000000000));

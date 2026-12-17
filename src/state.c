@@ -145,6 +145,11 @@ double x87_state_store_f64_slow(x87_state_t *st, x87_float80_t a)
 }
 
 #if defined(_MSC_VER) && defined(_M_IX86)
+/* These naked cdecl helpers have no frame pointer. Both read bytes at
+ * [esp+4], which MSVC cannot recognize as a use of the named parameter.
+ * Keep the bodies assembly-only so the full ext80 value stays in ST(0). */
+#pragma warning(push)
+#pragma warning(disable: 4100)
 static __declspec(naked) double __cdecl x87_st0_return_f64(const uint8_t *bytes)
 {
     __asm {
@@ -162,6 +167,7 @@ static __declspec(naked) float __cdecl x87_st0_return_f32(const uint8_t *bytes)
         ret
     }
 }
+#pragma warning(pop)
 #endif
 
 float x87_state_return_f32(x87_state_t *st, x87_float80_t a)
