@@ -31,23 +31,30 @@ static inline bool x87_native_control_matches(void)
 
 #if defined(_MSC_VER)
 
-static x87_float80_t x87_native_load_f32(float value)
+/* MSVC's x86 code generator can crash on "fstp tbyte ptr result"
+ * when it assigns a 10-byte type to the padded C struct. Address the
+ * destination through a register, as for the corresponding loads. */
+#define X87_NATIVE_STORE_RESULT() \
+    __asm { lea eax, result } \
+    __asm { fstp tbyte ptr [eax] }
+
+static inline x87_float80_t x87_native_load_f32(float value)
 {
     x87_float80_t result;
     __asm fld value
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static x87_float80_t x87_native_load_f64(double value)
+static inline x87_float80_t x87_native_load_f64(double value)
 {
     x87_float80_t result;
     __asm fld value
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static float x87_native_store_f32(x87_float80_t value)
+static inline float x87_native_store_f32(x87_float80_t value)
 {
     float result;
     const x87_float80_t *source = &value;
@@ -57,7 +64,7 @@ static float x87_native_store_f32(x87_float80_t value)
     return result;
 }
 
-static double x87_native_store_f64(x87_float80_t value)
+static inline double x87_native_store_f64(x87_float80_t value)
 {
     double result;
     const x87_float80_t *source = &value;
@@ -74,79 +81,79 @@ static double x87_native_store_f64(x87_float80_t value)
     __asm { mov eax, second_src } \
     __asm { fld tbyte ptr [eax] }
 
-static x87_float80_t x87_native_add(x87_float80_t first, x87_float80_t second)
+static inline x87_float80_t x87_native_add(x87_float80_t first, x87_float80_t second)
 {
     x87_float80_t result;
     X87_NATIVE_LOAD_PAIR(first, second)
     __asm faddp st(1), st
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static x87_float80_t x87_native_sub(x87_float80_t first, x87_float80_t second)
+static inline x87_float80_t x87_native_sub(x87_float80_t first, x87_float80_t second)
 {
     x87_float80_t result;
     X87_NATIVE_LOAD_PAIR(first, second)
     __asm fsubp st(1), st
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static x87_float80_t x87_native_mul(x87_float80_t first, x87_float80_t second)
+static inline x87_float80_t x87_native_mul(x87_float80_t first, x87_float80_t second)
 {
     x87_float80_t result;
     X87_NATIVE_LOAD_PAIR(first, second)
     __asm fmulp st(1), st
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static x87_float80_t x87_native_div(x87_float80_t first, x87_float80_t second)
+static inline x87_float80_t x87_native_div(x87_float80_t first, x87_float80_t second)
 {
     x87_float80_t result;
     X87_NATIVE_LOAD_PAIR(first, second)
     __asm fdivp st(1), st
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static x87_float80_t x87_native_atan2(x87_float80_t y, x87_float80_t x)
+static inline x87_float80_t x87_native_atan2(x87_float80_t y, x87_float80_t x)
 {
     x87_float80_t result;
     X87_NATIVE_LOAD_PAIR(y, x)
     __asm fpatan
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static x87_float80_t x87_native_fyl2x(x87_float80_t x, x87_float80_t y)
+static inline x87_float80_t x87_native_fyl2x(x87_float80_t x, x87_float80_t y)
 {
     x87_float80_t result;
     X87_NATIVE_LOAD_PAIR(y, x)
     __asm fyl2x
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     return result;
 }
 
-static x87_float80_t x87_native_scale(x87_float80_t value, x87_float80_t exponent)
+static inline x87_float80_t x87_native_scale(x87_float80_t value, x87_float80_t exponent)
 {
     x87_float80_t result;
     X87_NATIVE_LOAD_PAIR(exponent, value)
     __asm fscale
-    __asm fstp tbyte ptr result
+    X87_NATIVE_STORE_RESULT()
     __asm fstp st(0)
     return result;
 }
 
 #define X87_NATIVE_UNARY(NAME, INSTRUCTION) \
-    static x87_float80_t NAME(x87_float80_t value) \
+    static inline x87_float80_t NAME(x87_float80_t value) \
     { \
         x87_float80_t result; \
         const x87_float80_t *source = &value; \
         __asm { mov eax, source } \
         __asm { fld tbyte ptr [eax] } \
         __asm { INSTRUCTION } \
-        __asm { fstp tbyte ptr result } \
+        X87_NATIVE_STORE_RESULT() \
         return result; \
     }
 
@@ -250,6 +257,7 @@ X87_NATIVE_UNARY(x87_native_f2xm1, f2xm1)
 #undef X87_NATIVE_UNARY
 #ifdef X87_NATIVE_LOAD_PAIR
 #undef X87_NATIVE_LOAD_PAIR
+#undef X87_NATIVE_STORE_RESULT
 #endif
 
 #endif /* LIBX87_DETAIL_NATIVE_H */
