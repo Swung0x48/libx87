@@ -1,6 +1,7 @@
 /* test_ext80.c -- Core 80-bit extended-precision arithmetic, precision/rounding
  * modes, conversions, 10-byte serialization, and special encodings.
  */
+#include <fenv.h>
 #include <libx87/x87.h>
 
 #include <math.h>
@@ -183,6 +184,81 @@ static int check_specials_and_unsupported(void)
     return failures;
 }
 
+static uint64_t xorshift64(uint64_t *s)
+{
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+/* Verify that FP-assisted fast paths (div128, sqrt, q126_recip_1_2, pi/2 reduce)
+ * produce bit-identical results regardless of the host FPU rounding mode. */
+static int check_host_rounding_invariance(void)
+{
+    const int modes[4] = { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO };
+    const x87_ctx_t ctxs[3] = {
+        x87_ctx_make(X87_PREC_64, X87_ROUND_NEAREST),
+        x87_ctx_make(X87_PREC_53, X87_ROUND_DOWN),
+        x87_ctx_make(X87_PREC_24, X87_ROUND_UP),
+    };
+    const int saved = fegetround();
+    int failures = 0;
+
+    uint64_t seed = UINT64_C(0x9e3779b97f4a7c15);
+    x87_float80_t a_vals[256];
+    x87_float80_t b_vals[256];
+    for (int i = 0; i < 256; ++i) {
+        const uint64_t r1 = xorshift64(&seed);
+        const uint64_t r2 = xorshift64(&seed);
+        const uint16_t e1 = (uint16_t)(0x3ff0u + (r1 & 0x1fu));
+        const uint16_t e2 = (uint16_t)(0x3ff0u + (r2 & 0x1fu));
+        a_vals[i] = x87_from_bits(e1, r1 | UINT64_C(0x8000000000000000));
+        b_vals[i] = x87_from_bits(e2, r2 | UINT64_C(0x8000000000000000));
+    }
+    /* Include exact boundaries near 1.0, 2.0, powers of 2, and pi multiples. */
+    a_vals[0] = x87_from_bits(0x3fffu, UINT64_C(0x8000000000000000));
+    b_vals[0] = x87_from_bits(0x3fffu, UINT64_C(0x8000000000000001));
+    a_vals[1] = x87_from_bits(0x3fffu, UINT64_C(0xffffffffffffffff));
+    b_vals[1] = x87_from_bits(0x3fffu, UINT64_C(0x8000000000000000));
+    a_vals[2] = x87_from_bits(0x4000u, UINT64_C(0xffffffffffffffff));
+    b_vals[2] = x87_from_bits(0x3fffu, UINT64_C(0xffffffffffffffff));
+    /* Worst-case Knuth Algorithm D corner: q1 == 2^32 + 1 before clamping. */
+    a_vals[3] = x87_from_bits(0x3fffu, UINT64_C(0x80000000fffffffe));
+    b_vals[3] = x87_from_bits(0x3fffu, UINT64_C(0x80000000ffffffff));
+    a_vals[4] = x87_from_bits(0x3fffu, UINT64_C(0x80000000ffffffff));
+    b_vals[4] = x87_from_bits(0x3fffu, UINT64_C(0x8000000100000000));
+
+    for (int ci = 0; ci < 3; ++ci) {
+        const x87_ctx_t ctx = ctxs[ci];
+        for (int i = 0; i < 256; ++i) {
+            fesetround(FE_TONEAREST);
+            const x87_float80_t ref_div  = x87_div(ctx, a_vals[i], b_vals[i]);
+            const x87_float80_t ref_sqrt = x87_sqrt(ctx, a_vals[i]);
+            const x87_float80_t ref_sin  = x87_sin(ctx, a_vals[i]);
+            const x87_float80_t ref_cos  = x87_cos(ctx, a_vals[i]);
+            const x87_float80_t ref_tan  = x87_tan(ctx, a_vals[i]);
+            const x87_float80_t ref_atan = x87_atan2(ctx, a_vals[i], b_vals[i]);
+            const x87_float80_t ref_log  = x87_fyl2x(ctx, a_vals[i], b_vals[i]);
+
+            for (int m = 1; m < 4; ++m) {
+                fesetround(modes[m]);
+                failures += !eq80(x87_div(ctx, a_vals[i], b_vals[i]), ref_div);
+                failures += !eq80(x87_sqrt(ctx, a_vals[i]), ref_sqrt);
+                failures += !eq80(x87_sin(ctx, a_vals[i]), ref_sin);
+                failures += !eq80(x87_cos(ctx, a_vals[i]), ref_cos);
+                failures += !eq80(x87_tan(ctx, a_vals[i]), ref_tan);
+                failures += !eq80(x87_atan2(ctx, a_vals[i], b_vals[i]), ref_atan);
+                failures += !eq80(x87_fyl2x(ctx, a_vals[i], b_vals[i]), ref_log);
+            }
+        }
+    }
+    fesetround(saved);
+    return failures;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -190,6 +266,7 @@ int main(void)
     failures += check_precision_and_rounding();
     failures += check_conversions_and_generic();
     failures += check_specials_and_unsupported();
+    failures += check_host_rounding_invariance();
     if (failures != 0) {
         fprintf(stderr, "test_ext80: %d failure(s)\n", failures);
         return 1;

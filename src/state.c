@@ -203,11 +203,8 @@ x87_float80_t x87_state_div_slow(x87_state_t *st, x87_float80_t a, x87_float80_t
     return x87_div_f(st->ctx, a, b, &st->flags);
 }
 
-x87_float80_t x87_state_sqrt(x87_state_t *st, x87_float80_t a)
+x87_float80_t x87_state_sqrt_slow(x87_state_t *st, x87_float80_t a)
 {
-#if defined(_M_IX86) || defined(__i386__)
-    if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_sqrt(a);
-#endif
     return x87_sqrt_f(st->ctx, a, &st->flags);
 }
 

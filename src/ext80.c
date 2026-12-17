@@ -28,8 +28,8 @@ x87_ctx_t x87_ctx_from_fenv(void)
 
 /* ── Universal IEEE-754 / x87 round-and-pack ────────────────────────────── */
 
-x87_float80_t x87_round_pack_f(x87_ctx_t ctx, uint32_t sign, int exp,
-                               uint64_t sig, uint64_t rest, unsigned *flags)
+static inline x87_float80_t ext80_round_pack_inline(x87_ctx_t ctx, uint32_t sign, int exp,
+                                                    uint64_t sig, uint64_t rest, unsigned *flags)
 {
     const uint64_t step = (ctx.prec == X87_PREC_64) ? UINT64_C(1)
                         : (ctx.prec == X87_PREC_53) ? (UINT64_C(1) << 11)
@@ -37,8 +37,7 @@ x87_float80_t x87_round_pack_f(x87_ctx_t ctx, uint32_t sign, int exp,
     const uint64_t mask = ~(step - UINT64_C(1));
     const uint64_t half = UINT64_C(1) << 63;
 
-    if (exp <= 0) {
-        /* IEEE-754 tininess detected after rounding (unbounded exponent). */
+    if (X87_UNLIKELY(exp <= 0)) {
         bool is_tiny = (exp < 0);
         if (!is_tiny) {
             const uint64_t u_sig = sig & mask;
@@ -109,7 +108,7 @@ x87_float80_t x87_round_pack_f(x87_ctx_t ctx, uint32_t sign, int exp,
             ++exp;
         }
     }
-    if (exp >= 0x7fff) {
+    if (X87_UNLIKELY(exp >= 0x7fff)) {
         x87_raise(flags, X87_EXC_OVERFLOW | X87_EXC_INEXACT);
         const bool to_inf = (ctx.round == X87_ROUND_NEAREST) ||
                             (ctx.round == X87_ROUND_UP && sign == 0u) ||
@@ -123,6 +122,12 @@ x87_float80_t x87_round_pack_f(x87_ctx_t ctx, uint32_t sign, int exp,
         x87_raise(flags, X87_EXC_INEXACT);
     }
     return x87_from_bits((uint16_t)((sign << 15) | (uint32_t)exp), r_sig);
+}
+
+x87_float80_t x87_round_pack_f(x87_ctx_t ctx, uint32_t sign, int exp,
+                               uint64_t sig, uint64_t rest, unsigned *flags)
+{
+    return ext80_round_pack_inline(ctx, sign, exp, sig, rest, flags);
 }
 
 /* ── Conversions ────────────────────────────────────────────────────────── */
@@ -373,9 +378,94 @@ double x87_to_f64_slow(x87_ctx_t ctx, x87_float80_t a)
 
 /* ── Core arithmetic: add / sub / mul / div / sqrt / compare ────────────── */
 
+static inline x87_float80_t ext80_add_normals(x87_ctx_t ctx, uint16_t a_se, uint16_t b_se,
+                                              int a_exp, uint64_t a_sig,
+                                              int b_exp, uint64_t b_sig, unsigned *flags)
+{
+    const bool swap = (a_exp < b_exp) || (a_exp == b_exp && a_sig < b_sig);
+    const uint64_t big_sig = swap ? b_sig : a_sig;
+    const uint64_t lesser_sig = swap ? a_sig : b_sig;
+    const int big_exp = swap ? b_exp : a_exp;
+    const int gap = big_exp - (swap ? a_exp : b_exp);
+    const uint32_t sign = (uint32_t)((swap ? b_se : a_se) >> 15);
+
+#if defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__aarch64__))
+    __extension__ typedef unsigned __int128 nu128;
+    if (((a_se ^ b_se) & 0x8000u) == 0u) {
+        nu128 aligned;
+        if (gap < 64) {
+            aligned = ((nu128)lesser_sig << 63) >> gap;
+        } else if (gap < 127) {
+            const int s = gap - 63;
+            aligned = (nu128)(lesser_sig >> s) | (nu128)((lesser_sig << (64 - s)) != 0u);
+        } else {
+            aligned = (nu128)1u;
+        }
+        const nu128 sum = ((nu128)big_sig << 63) + aligned;
+        const uint64_t hi = (uint64_t)(sum >> 64);
+        const uint64_t lo = (uint64_t)sum;
+        const uint64_t carry = hi >> 63;
+        const uint64_t sig = carry ? hi : ((hi << 1) | (lo >> 63));
+        const uint64_t rest = carry ? lo : (lo << 1);
+        return ext80_round_pack_inline(ctx, sign, big_exp + (int)carry, sig, rest, flags);
+    }
+
+    if (gap == 0 && big_sig == lesser_sig) {
+        return x87_from_bits((uint16_t)(ctx.round == X87_ROUND_DOWN ? 0x8000u : 0u), 0u);
+    }
+    nu128 aligned;
+    if (gap < 64) {
+        aligned = ((nu128)lesser_sig << 64) >> gap;
+    } else if (gap < 128) {
+        const int s = gap - 64;
+        aligned = (nu128)(lesser_sig >> s) | (nu128)(s > 0 && (lesser_sig << (64 - s)) != 0u);
+    } else {
+        aligned = (nu128)1u;
+    }
+    const nu128 diff = ((nu128)big_sig << 64) - aligned;
+    const uint64_t d_hi = (uint64_t)(diff >> 64);
+    const uint64_t d_lo = (uint64_t)diff;
+    const int shift = d_hi ? x87_clz64(d_hi) : 64 + x87_clz64(d_lo);
+    const nu128 norm = diff << shift;
+    return ext80_round_pack_inline(ctx, sign, big_exp - shift, (uint64_t)(norm >> 64), (uint64_t)norm, flags);
+#else
+    if (((a_se ^ b_se) & 0x8000u) == 0u) {
+        const x87_u128_t aligned = u128_shr_jam(u128_make(lesser_sig >> 1, lesser_sig << 63), gap);
+        const uint64_t lo = (big_sig << 63) + aligned.lo;
+        const uint64_t hi = (big_sig >> 1) + aligned.hi + (uint64_t)(lo < (big_sig << 63));
+        const uint64_t carry = hi >> 63;
+        const uint64_t sig = carry ? hi : ((hi << 1) | (lo >> 63));
+        const uint64_t rest = carry ? lo : (lo << 1);
+        return ext80_round_pack_inline(ctx, sign, big_exp + (int)carry, sig, rest, flags);
+    }
+
+    if (gap == 0 && big_sig == lesser_sig) {
+        return x87_from_bits((uint16_t)(ctx.round == X87_ROUND_DOWN ? 0x8000u : 0u), 0u);
+    }
+    const x87_u128_t aligned = u128_shr_jam(u128_make(lesser_sig, 0u), gap);
+    uint64_t lo = 0u - aligned.lo;
+    uint64_t hi = big_sig - aligned.hi - (uint64_t)(aligned.lo != 0u);
+    const int shift = hi ? x87_clz64(hi) : 64 + x87_clz64(lo);
+    if (shift >= 64) {
+        hi = lo << (shift - 64);
+        lo = 0u;
+    } else if (shift > 0) {
+        hi = (hi << shift) | (lo >> (64 - shift));
+        lo <<= shift;
+    }
+    return ext80_round_pack_inline(ctx, sign, big_exp - shift, hi, lo, flags);
+#endif
+}
+
 x87_float80_t x87_add_f(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b,
                         unsigned neg_b, unsigned *flags)
 {
+    if (x87_fast_is_normal(a) && x87_fast_is_normal(b)) {
+        const uint16_t b_se = (uint16_t)(b.se ^ (neg_b << 15));
+        return ext80_add_normals(ctx, a.se, b_se,
+                                 (int)(a.se & 0x7fffu), a.sig,
+                                 (int)(b_se & 0x7fffu), b.sig, flags);
+    }
     if (x87_is_unsupported(a) || x87_is_unsupported(b)) {
         x87_raise(flags, X87_EXC_INVALID);
         return x87_default_nan();
@@ -411,56 +501,33 @@ x87_float80_t x87_add_f(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b,
         int e;
         uint64_t s;
         x87_norm_finite_f(b, &e, &s, flags);
-        return x87_round_pack_f(ctx, (uint32_t)(b.se >> 15), e, s, 0u, flags);
+        return ext80_round_pack_inline(ctx, (uint32_t)(b.se >> 15), e, s, 0u, flags);
     }
     if (b_zero) {
         int e;
         uint64_t s;
         x87_norm_finite_f(a, &e, &s, flags);
-        return x87_round_pack_f(ctx, (uint32_t)(a.se >> 15), e, s, 0u, flags);
+        return ext80_round_pack_inline(ctx, (uint32_t)(a.se >> 15), e, s, 0u, flags);
     }
 
     int a_exp, b_exp;
     uint64_t a_sig, b_sig;
     x87_norm_finite_f(a, &a_exp, &a_sig, flags);
     x87_norm_finite_f(b, &b_exp, &b_sig, flags);
-
-    const bool swap = (a_exp < b_exp) || (a_exp == b_exp && a_sig < b_sig);
-    const uint64_t big_sig = swap ? b_sig : a_sig;
-    const uint64_t lesser_sig = swap ? a_sig : b_sig;
-    const int big_exp = swap ? b_exp : a_exp;
-    const int gap = big_exp - (swap ? a_exp : b_exp);
-    const uint32_t sign = (uint32_t)((swap ? b.se : a.se) >> 15);
-
-    if (((a.se ^ b.se) & 0x8000u) == 0u) {
-        const x87_u128_t aligned = u128_shr_jam(u128_make(lesser_sig >> 1, lesser_sig << 63), gap);
-        const uint64_t lo = (big_sig << 63) + aligned.lo;
-        const uint64_t hi = (big_sig >> 1) + aligned.hi + (uint64_t)(lo < (big_sig << 63));
-        const uint64_t carry = hi >> 63;
-        const uint64_t sig = carry ? hi : ((hi << 1) | (lo >> 63));
-        const uint64_t rest = carry ? lo : (lo << 1);
-        return x87_round_pack_f(ctx, sign, big_exp + (int)carry, sig, rest, flags);
-    }
-
-    if (gap == 0 && big_sig == lesser_sig) {
-        return x87_from_bits((uint16_t)(ctx.round == X87_ROUND_DOWN ? 0x8000u : 0u), 0u);
-    }
-    const x87_u128_t aligned = u128_shr_jam(u128_make(lesser_sig, 0u), gap);
-    uint64_t lo = 0u - aligned.lo;
-    uint64_t hi = big_sig - aligned.hi - (uint64_t)(aligned.lo != 0u);
-    const int shift = hi ? x87_clz64(hi) : 64 + x87_clz64(lo);
-    if (shift >= 64) {
-        hi = lo << (shift - 64);
-        lo = 0u;
-    } else if (shift > 0) {
-        hi = (hi << shift) | (lo >> (64 - shift));
-        lo <<= shift;
-    }
-    return x87_round_pack_f(ctx, sign, big_exp - shift, hi, lo, flags);
+    return ext80_add_normals(ctx, a.se, b.se, a_exp, a_sig, b_exp, b_sig, flags);
 }
 
 x87_float80_t x87_mul_f(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b, unsigned *flags)
 {
+    if (x87_fast_is_normal(a) && x87_fast_is_normal(b)) {
+        const uint32_t sign = (uint32_t)((a.se ^ b.se) >> 15);
+        const x87_u128_t p = u128_mul64(a.sig, b.sig);
+        const uint64_t carry = p.hi >> 63;
+        const uint64_t sig = carry ? p.hi : ((p.hi << 1) | (p.lo >> 63));
+        const uint64_t rest = carry ? p.lo : (p.lo << 1);
+        return ext80_round_pack_inline(ctx, sign,
+            (int)(a.se & 0x7fffu) + (int)(b.se & 0x7fffu) - 0x3fff + (int)carry, sig, rest, flags);
+    }
     if (x87_is_unsupported(a) || x87_is_unsupported(b)) {
         x87_raise(flags, X87_EXC_INVALID);
         return x87_default_nan();
@@ -497,11 +564,31 @@ x87_float80_t x87_mul_f(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b, unsigne
     const uint64_t carry = p.hi >> 63;
     const uint64_t sig = carry ? p.hi : ((p.hi << 1) | (p.lo >> 63));
     const uint64_t rest = carry ? p.lo : (p.lo << 1);
-    return x87_round_pack_f(ctx, sign, a_exp + b_exp - 0x3fff + (int)carry, sig, rest, flags);
+    return ext80_round_pack_inline(ctx, sign, a_exp + b_exp - 0x3fff + (int)carry, sig, rest, flags);
 }
 
 x87_float80_t x87_div_f(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b, unsigned *flags)
 {
+    if (x87_fast_is_normal(a) && x87_fast_is_normal(b)) {
+        const uint32_t sign = (uint32_t)((a.se ^ b.se) >> 15);
+        int exp = (int)(a.se & 0x7fffu) - (int)(b.se & 0x7fffu) + 0x3fff;
+        uint64_t hi, lo;
+        if (a.sig >= b.sig) {
+            hi = a.sig >> 1;
+            lo = a.sig << 63;
+        } else {
+            hi = a.sig;
+            lo = 0u;
+            --exp;
+        }
+        uint64_t rem;
+        const uint64_t q = u128_div64(hi, lo, b.sig, &rem);
+        const uint64_t half = UINT64_C(1) << 63;
+        const uint64_t rest = (rem == 0u) ? 0u
+                            : (rem > b.sig - rem) ? (half | 1u)
+                            : (rem == b.sig - rem) ? half : 1u;
+        return ext80_round_pack_inline(ctx, sign, exp, q, rest, flags);
+    }
     if (x87_is_unsupported(a) || x87_is_unsupported(b)) {
         x87_raise(flags, X87_EXC_INVALID);
         return x87_default_nan();
@@ -559,7 +646,7 @@ x87_float80_t x87_div_f(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b, unsigne
     const uint64_t rest = (rem == 0u) ? 0u
                         : (rem > b_sig - rem) ? (half | 1u)
                         : (rem == b_sig - rem) ? half : 1u;
-    return x87_round_pack_f(ctx, sign, exp, q, rest, flags);
+    return ext80_round_pack_inline(ctx, sign, exp, q, rest, flags);
 }
 
 x87_float80_t x87_sqrt_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags)
@@ -590,6 +677,7 @@ x87_float80_t x87_sqrt_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags)
         res_exp = ((e_unb - 1) >> 1) + 0x3fff;
     }
     const double approx = sqrt((double)N.hi) * 4294967296.0;
+    const double inv_2q = 0.5 / approx;
     uint64_t q = (approx >= 18446744073709551616.0) ? UINT64_MAX
                : (approx < 9223372036854775808.0) ? X87_IBIT
                : (uint64_t)approx;
@@ -598,12 +686,12 @@ x87_float80_t x87_sqrt_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags)
     if (u128_lt(q2, N)) {
         const x87_u128_t diff = u128_sub(N, q2);
         const double diff_d = (double)diff.hi * 18446744073709551616.0 + (double)diff.lo;
-        const uint64_t delta = (uint64_t)(diff_d / (2.0 * (double)q));
+        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
         q = (delta > UINT64_MAX - q) ? UINT64_MAX : (q + delta);
     } else if (u128_lt(N, q2)) {
         const x87_u128_t diff = u128_sub(q2, N);
         const double diff_d = (double)diff.hi * 18446744073709551616.0 + (double)diff.lo;
-        const uint64_t delta = (uint64_t)(diff_d / (2.0 * (double)q));
+        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
         q = (delta >= q - X87_IBIT) ? X87_IBIT : (q - delta);
     }
 
@@ -813,7 +901,7 @@ x87_float80_t x87_div_slow(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
     return x87_div_f(ctx, a, b, NULL);
 }
 
-x87_float80_t x87_sqrt(x87_ctx_t ctx, x87_float80_t a)
+x87_float80_t x87_sqrt_slow(x87_ctx_t ctx, x87_float80_t a)
 {
     return x87_sqrt_f(ctx, a, NULL);
 }

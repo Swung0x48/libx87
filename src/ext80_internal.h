@@ -10,6 +10,12 @@
 #define X87_QBIT (UINT64_C(1) << 62)
 #define X87_IBIT (UINT64_C(1) << 63)
 
+#if defined(__GNUC__) || defined(__clang__)
+#define X87_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define X87_UNLIKELY(x) (x)
+#endif
+
 /* ── Portable 128-bit unsigned arithmetic ───────────────────────────────── */
 
 typedef struct x87_u128 {

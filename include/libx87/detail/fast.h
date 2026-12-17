@@ -10,6 +10,7 @@
 #ifndef LIBX87_DETAIL_FAST_H
 #define LIBX87_DETAIL_FAST_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -74,7 +75,8 @@ static inline int x87_fast_clz64(uint64_t v) /* v != 0 */
 #endif
 }
 
-/* (hi:lo) / divisor where (divisor >> 63) == 1 and hi < divisor. */
+/* (hi:lo) / divisor where (divisor >> 63) == 1 and hi < divisor.
+ * Exact 64-bit quotient and remainder under all host FP rounding modes. */
 static inline uint64_t x87_fast_div128(uint64_t hi, uint64_t lo, uint64_t divisor,
                                        uint64_t *rem_out)
 {
@@ -86,6 +88,7 @@ static inline uint64_t x87_fast_div128(uint64_t hi, uint64_t lo, uint64_t diviso
     *rem_out = r;
     return q;
 #else
+    /* Two 64/32 steps with 32-bit digits (Knuth Algorithm D). */
     const uint64_t base = UINT64_C(1) << 32;
     const uint64_t d1 = divisor >> 32;
     const uint64_t d0 = divisor & UINT64_C(0xffffffff);
@@ -93,21 +96,21 @@ static inline uint64_t x87_fast_div128(uint64_t hi, uint64_t lo, uint64_t diviso
     const uint64_t n0 = lo & UINT64_C(0xffffffff);
     uint64_t q1 = hi / d1;
     uint64_t rhat = hi - q1 * d1;
-    while (q1 >= base || q1 * d0 > base * rhat + n1) {
+    while (q1 >= base || q1 * d0 > (rhat << 32) + n1) {
         --q1;
         rhat += d1;
         if (rhat >= base) break;
     }
-    const uint64_t partial = hi * base + n1 - q1 * divisor;
+    const uint64_t partial = (hi << 32) + n1 - q1 * divisor;
     uint64_t q0 = partial / d1;
     rhat = partial - q0 * d1;
-    while (q0 >= base || q0 * d0 > base * rhat + n0) {
+    while (q0 >= base || q0 * d0 > (rhat << 32) + n0) {
         --q0;
         rhat += d1;
         if (rhat >= base) break;
     }
-    *rem_out = partial * base + n0 - q0 * divisor;
-    return q1 * base + q0;
+    *rem_out = (partial << 32) + n0 - q0 * divisor;
+    return (q1 << 32) | q0;
 #endif
 }
 
@@ -288,6 +291,53 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
     const unsigned sign = (unsigned)((((uint64_t)a_se & ~swap) | ((uint64_t)b_se & swap)) >> 15) & 1u;
     const int gap = big_exp - lesser_exp;
 
+#if defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__aarch64__))
+    __extension__ typedef unsigned __int128 x87_u128_native;
+    if (((a_se ^ b_se) & 0x8000u) == 0u) {
+        x87_u128_native aligned;
+        if (gap < 64) {
+            aligned = ((x87_u128_native)lesser_sig << 63) >> gap;
+        } else if (gap < 127) {
+            const int s = gap - 63;
+            aligned = (x87_u128_native)(lesser_sig >> s) |
+                      (x87_u128_native)((lesser_sig << (64 - s)) != 0u);
+        } else {
+            aligned = (x87_u128_native)1u;
+        }
+        const x87_u128_native sum = ((x87_u128_native)big_sig << 63) + aligned;
+        const uint64_t hi = (uint64_t)(sum >> 64);
+        const uint64_t lo = (uint64_t)sum;
+        const uint64_t carry = hi >> 63;
+        const uint64_t keep = carry - 1u;
+        const uint64_t sig = (hi & ~keep) | (((hi << 1) | (lo >> 63)) & keep);
+        const uint64_t rest = (lo & ~keep) | ((lo << 1) & keep);
+        return x87_fast_round_pack(sign, big_exp + (int)carry, sig, rest, out, inexact_out);
+    }
+
+    if (gap == 0 && big_sig == lesser_sig) {
+        out->sig = 0u;
+        out->se = 0u;
+        return true;
+    }
+
+    x87_u128_native aligned;
+    if (gap < 64) {
+        aligned = ((x87_u128_native)lesser_sig << 64) >> gap;
+    } else if (gap < 128) {
+        const int s = gap - 64;
+        aligned = (x87_u128_native)(lesser_sig >> s) |
+                  (x87_u128_native)(s > 0 && (lesser_sig << (64 - s)) != 0u);
+    } else {
+        aligned = (x87_u128_native)1u;
+    }
+    const x87_u128_native diff = ((x87_u128_native)big_sig << 64) - aligned;
+    const uint64_t d_hi = (uint64_t)(diff >> 64);
+    const uint64_t d_lo = (uint64_t)diff;
+    const int shift = d_hi ? x87_fast_clz64(d_hi) : 64 + x87_fast_clz64(d_lo);
+    const x87_u128_native norm = diff << shift;
+    return x87_fast_round_pack(sign, big_exp - shift, (uint64_t)(norm >> 64), (uint64_t)norm,
+                               out, inexact_out);
+#else
     if (((a_se ^ b_se) & 0x8000u) == 0u) {
         x87_fast_u128_t aligned;
         if (gap < 64) {
@@ -332,6 +382,7 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
         lo <<= shift;
     }
     return x87_fast_round_pack(sign, big_exp - shift, hi, lo, out, inexact_out);
+#endif
 }
 
 static inline bool x87_fast_mul(x87_float80_t a, x87_float80_t b,
@@ -381,6 +432,77 @@ static inline bool x87_fast_div(x87_float80_t a, x87_float80_t b,
                         : (rem > b.sig - rem) ? (half | 1u)
                         : (rem == b.sig - rem) ? half : 1u;
     return x87_fast_round_pack(sign, exp, q, rest, out, inexact_out);
+}
+
+static inline bool x87_fast_sqrt(x87_float80_t a, x87_float80_t *out, bool *inexact_out)
+{
+#if defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__aarch64__))
+    if ((a.se & 0x8000u) != 0u || !x87_fast_is_normal(a)) return false;
+    __extension__ typedef unsigned __int128 x87_u128_native;
+    const int e_unb = (int)a.se - 0x3fff;
+    x87_u128_native N;
+    int res_exp;
+    if ((e_unb & 1) == 0) {
+        N = (x87_u128_native)a.sig << 63;
+        res_exp = (e_unb >> 1) + 0x3fff;
+    } else {
+        N = (x87_u128_native)a.sig << 64;
+        res_exp = ((e_unb - 1) >> 1) + 0x3fff;
+    }
+    const double approx = sqrt((double)(uint64_t)(N >> 64)) * 4294967296.0;
+    const double inv_2q = 0.5 / approx;
+    const uint64_t ibit = UINT64_C(1) << 63;
+    uint64_t q = (approx >= 18446744073709551616.0) ? UINT64_MAX
+               : (approx < 9223372036854775808.0) ? ibit
+               : (uint64_t)approx;
+
+    x87_u128_native q2 = (x87_u128_native)q * (x87_u128_native)q;
+    if (q2 < N) {
+        const x87_u128_native diff = N - q2;
+        const double diff_d = (double)(uint64_t)(diff >> 64) * 18446744073709551616.0 + (double)(uint64_t)diff;
+        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
+        q = (delta > UINT64_MAX - q) ? UINT64_MAX : (q + delta);
+    } else if (N < q2) {
+        const x87_u128_native diff = q2 - N;
+        const double diff_d = (double)(uint64_t)(diff >> 64) * 18446744073709551616.0 + (double)(uint64_t)diff;
+        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
+        q = (delta >= q - ibit) ? ibit : (q - delta);
+    }
+
+    q2 = (x87_u128_native)q * (x87_u128_native)q;
+    while (N < q2) {
+        q2 -= ((x87_u128_native)q << 1) - 1u;
+        --q;
+    }
+    x87_u128_native rem = N - q2;
+    while (q < UINT64_MAX) {
+        const x87_u128_native step = ((x87_u128_native)q << 1) | 1u;
+        if (step <= rem) {
+            rem -= step;
+            ++q;
+        } else {
+            break;
+        }
+    }
+    if (rem != 0u) {
+        if (inexact_out) *inexact_out = true;
+        if (rem > (x87_u128_native)q) {
+            ++q;
+            if (q == 0u) {
+                q = ibit;
+                ++res_exp;
+            }
+        }
+    }
+    out->sig = q;
+    out->se = (uint16_t)res_exp;
+    return true;
+#else
+    (void)a;
+    (void)out;
+    (void)inexact_out;
+    return false;
+#endif
 }
 
 #endif /* LIBX87_DETAIL_FAST_H */

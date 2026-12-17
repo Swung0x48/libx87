@@ -159,7 +159,7 @@ double x87_to_f64_slow(x87_ctx_t ctx, x87_float80_t a);
 x87_float80_t x87_add_slow(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b, unsigned neg_b);
 x87_float80_t x87_mul_slow(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b);
 x87_float80_t x87_div_slow(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b);
-x87_float80_t x87_sqrt(x87_ctx_t ctx, x87_float80_t a);
+x87_float80_t x87_sqrt_slow(x87_ctx_t ctx, x87_float80_t a);
 x87_rel_t x87_compare(x87_float80_t a, x87_float80_t b);
 x87_float80_t x87_round_int(x87_ctx_t ctx, x87_float80_t a);
 x87_float80_t x87_scale(x87_ctx_t ctx, x87_float80_t a, x87_float80_t exp_val);
@@ -243,6 +243,13 @@ static inline x87_float80_t x87_div(x87_ctx_t ctx, x87_float80_t a, x87_float80_
     return x87_div_slow(ctx, a, b);
 }
 
+static inline x87_float80_t x87_sqrt(x87_ctx_t ctx, x87_float80_t a)
+{
+    x87_float80_t r;
+    if (ctx.fast_64rn && x87_fast_sqrt(a, &r, NULL)) return r;
+    return x87_sqrt_slow(ctx, a);
+}
+
 /* Round-trip through memory (FSTP m32/m64 + FLD). */
 static inline x87_float80_t x87_round_f32(x87_ctx_t ctx, x87_float80_t a)
 {
@@ -276,7 +283,7 @@ double x87_state_return_f64(x87_state_t *st, x87_float80_t a);
 x87_float80_t x87_state_add_slow(x87_state_t *st, x87_float80_t a, x87_float80_t b, unsigned neg_b);
 x87_float80_t x87_state_mul_slow(x87_state_t *st, x87_float80_t a, x87_float80_t b);
 x87_float80_t x87_state_div_slow(x87_state_t *st, x87_float80_t a, x87_float80_t b);
-x87_float80_t x87_state_sqrt(x87_state_t *st, x87_float80_t a);
+x87_float80_t x87_state_sqrt_slow(x87_state_t *st, x87_float80_t a);
 x87_rel_t x87_state_compare(x87_state_t *st, x87_float80_t a, x87_float80_t b, bool quiet);
 x87_float80_t x87_state_round_int(x87_state_t *st, x87_float80_t a);
 x87_float80_t x87_state_scale(x87_state_t *st, x87_float80_t a, x87_float80_t exp_val);
@@ -385,6 +392,16 @@ static inline x87_float80_t x87_state_div(x87_state_t *st, x87_float80_t a, x87_
     x87_float80_t r;
     if (st->ctx.fast_64rn && x87_fast_div(a, b, &r, &st->fast_inexact)) return r;
     return x87_state_div_slow(st, a, b);
+}
+
+static inline x87_float80_t x87_state_sqrt(x87_state_t *st, x87_float80_t a)
+{
+#if defined(_M_IX86) || defined(__i386__)
+    if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_sqrt(a);
+#endif
+    x87_float80_t r;
+    if (st->ctx.fast_64rn && x87_fast_sqrt(a, &r, &st->fast_inexact)) return r;
+    return x87_state_sqrt_slow(st, a);
 }
 
 /* ── Single-rounding binary32 scalar operations ─────────────────────────── */
