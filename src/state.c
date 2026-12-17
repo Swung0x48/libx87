@@ -8,6 +8,7 @@
 
 /* ── Hardware x87 control-word utilities ────────────────────────────────── */
 
+#if !defined(_M_IX86) && !defined(__i386__)
 static uint16_t x87_soft_cw_from_fenv(void)
 {
     unsigned rounding = 0u;
@@ -25,6 +26,7 @@ static uint16_t x87_soft_cw_from_fenv(void)
     }
     return (uint16_t)((rounding << 10) | 0x037fu);
 }
+#endif
 
 uint16_t x87_hw_read_cw(void)
 {
@@ -276,81 +278,6 @@ x87_float80_t x87_state_atan2(x87_state_t *st, x87_float80_t y, x87_float80_t x)
     return x87_atan2_f(st->ctx, y, x, &st->flags);
 }
 
-x87_float80_t x87_state_asin(x87_state_t *st, x87_float80_t a)
-{
-#if defined(_M_IX86) || defined(__i386__)
-    if (st->native_arithmetic || st->native_transcendental) {
-        x87_state_t rt;
-        x87_state_init_native(&rt, (x87_prec_t)st->ctx.prec, X87_ROUND_NEAREST,
-                              st->native_arithmetic, st->native_transcendental);
-        const double rounded = x87_state_store_f64(&rt, a);
-        uint64_t bits;
-        memcpy(&bits, &rounded, sizeof(bits));
-        const uint32_t exp = (uint32_t)((bits >> 52) & 0x7ffu);
-        const uint64_t frac = bits & UINT64_C(0xfffffffffffff);
-        x87_float80_t res;
-        if (exp < 0x3ffu) {
-            const x87_float80_t one = x87_state_load_f64(&rt, 1.0);
-            const x87_float80_t root = x87_state_sqrt(&rt,
-                x87_state_mul(&rt, x87_state_add(&rt, one, a), x87_state_sub(&rt, one, a)));
-            res = x87_state_atan2(&rt, a, root);
-        } else if (exp == 0x3ffu && frac == 0u) {
-            res = x87_from_bits((bits >> 63) ? 0xbfffu : 0x3fffu, UINT64_C(0xc90fdaa22168c235));
-        } else if (exp == 0x7ffu && frac != 0u) {
-            x87_state_raise_exceptions(st, x87_state_get_exceptions(&rt));
-            return x87_quiet_nan_f(a, &st->flags);
-        } else {
-            x87_state_raise_exceptions(st, X87_EXC_INVALID | x87_state_get_exceptions(&rt));
-            return x87_default_nan();
-        }
-        if (st->ctx.prec != X87_PREC_53 || st->ctx.round != X87_ROUND_NEAREST) {
-            res = x87_state_load_f64(&rt, x87_state_store_f64(&rt, res));
-        }
-        x87_state_raise_exceptions(st, x87_state_get_exceptions(&rt));
-        return res;
-    }
-#endif
-    return x87_asin_f(st->ctx, a, &st->flags);
-}
-
-x87_float80_t x87_state_acos(x87_state_t *st, x87_float80_t a)
-{
-#if defined(_M_IX86) || defined(__i386__)
-    if (st->native_arithmetic || st->native_transcendental) {
-        x87_state_t rt;
-        x87_state_init_native(&rt, (x87_prec_t)st->ctx.prec, X87_ROUND_NEAREST,
-                              st->native_arithmetic, st->native_transcendental);
-        const double rounded = x87_state_store_f64(&rt, a);
-        uint64_t bits;
-        memcpy(&bits, &rounded, sizeof(bits));
-        const uint32_t exp = (uint32_t)((bits >> 52) & 0x7ffu);
-        const uint64_t frac = bits & UINT64_C(0xfffffffffffff);
-        x87_float80_t res;
-        if (exp < 0x3ffu) {
-            const x87_float80_t one = x87_state_load_f64(&rt, 1.0);
-            const x87_float80_t root = x87_state_sqrt(&rt,
-                x87_state_mul(&rt, x87_state_add(&rt, one, a), x87_state_sub(&rt, one, a)));
-            res = x87_state_atan2(&rt, root, a);
-        } else if (exp == 0x3ffu && frac == 0u) {
-            res = (bits >> 63) ? x87_from_bits(0x4000u, UINT64_C(0xc90fdaa22168c235))
-                               : x87_from_bits(0u, 0u);
-        } else if (exp == 0x7ffu && frac != 0u) {
-            x87_state_raise_exceptions(st, x87_state_get_exceptions(&rt));
-            return x87_quiet_nan_f(a, &st->flags);
-        } else {
-            x87_state_raise_exceptions(st, X87_EXC_INVALID | x87_state_get_exceptions(&rt));
-            return x87_default_nan();
-        }
-        if (st->ctx.prec != X87_PREC_53 || st->ctx.round != X87_ROUND_NEAREST) {
-            res = x87_state_load_f64(&rt, x87_state_store_f64(&rt, res));
-        }
-        x87_state_raise_exceptions(st, x87_state_get_exceptions(&rt));
-        return res;
-    }
-#endif
-    return x87_acos_f(st->ctx, a, &st->flags);
-}
-
 x87_float80_t x87_state_f2xm1(x87_state_t *st, x87_float80_t a)
 {
 #if defined(_M_IX86) || defined(__i386__)
@@ -365,14 +292,4 @@ x87_float80_t x87_state_fyl2x(x87_state_t *st, x87_float80_t x, x87_float80_t y)
     if (st->native_transcendental && x87_state_use_native(st)) return x87_native_fyl2x(x, y);
 #endif
     return x87_fyl2x_f(st->ctx, x, y, &st->flags);
-}
-
-x87_float80_t x87_state_exp(x87_state_t *st, x87_float80_t a)
-{
-    const x87_float80_t t = x87_state_mul(st, a, x87_state_log2e(st));
-    const x87_float80_t k = x87_state_round_int(st, t);
-    const x87_float80_t frac = x87_state_sub(st, t, k);
-    const x87_float80_t one = x87_state_load_f64(st, 1.0);
-    const x87_float80_t y = x87_state_add(st, x87_state_f2xm1(st, frac), one);
-    return x87_state_scale(st, y, k);
 }

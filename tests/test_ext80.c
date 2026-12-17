@@ -194,7 +194,7 @@ static uint64_t xorshift64(uint64_t *s)
     return x;
 }
 
-/* Verify that FP-assisted fast paths (div128, sqrt, q126_recip_1_2, pi/2 reduce)
+/* Verify that integer fast paths (div128, sqrt, q126_recip_1_2, pi/2 reduce)
  * produce bit-identical results regardless of the host FPU rounding mode. */
 static int check_host_rounding_invariance(void)
 {
@@ -259,6 +259,66 @@ static int check_host_rounding_invariance(void)
     return failures;
 }
 
+/* Exercise both sides of every reciprocal-square-root seed boundary.
+ * In round-down mode q must satisfy q^2 <= N < (q+1)^2. */
+static int check_sqrt_boundaries(void)
+{
+    const x87_ctx_t down = x87_ctx_make(X87_PREC_64, X87_ROUND_DOWN);
+    int failures = 0;
+    for (unsigned bin = 16u; bin <= 64u; ++bin) {
+        for (int side = -1; side <= 1; ++side) {
+            if ((bin == 16u && side < 0) || (bin == 64u && side >= 0)) continue;
+            const bool odd = bin > 32u || (bin == 32u && side >= 0);
+            const uint64_t base = (uint64_t)bin << (odd ? 58 : 59);
+            const uint64_t sig = side < 0 ? base - 1u : base + (unsigned)side;
+            const x87_float80_t a = x87_from_bits(odd ? 0x4000u : 0x3fffu, sig);
+            const uint64_t hi = odd ? sig : sig >> 1;
+            const uint64_t lo = odd ? 0u : sig << 63;
+            const x87_float80_t root = x87_sqrt(down, a);
+            const x87_fast_u128_t sq = x87_fast_mul64(root.sig, root.sig);
+            failures += root.se != 0x3fffu || sq.hi > hi || (sq.hi == hi && sq.lo > lo);
+            if (root.sig != UINT64_MAX) {
+                const x87_fast_u128_t next = x87_fast_mul64(root.sig + 1u, root.sig + 1u);
+                failures += next.hi < hi || (next.hi == hi && next.lo <= lo);
+            }
+            const uint64_t rem = lo - sq.lo;
+            const bool up = hi - sq.hi > (uint64_t)(lo < sq.lo) || rem > root.sig;
+            const x87_float80_t rn = x87_sqrt(x87_ctx_default(), a);
+            failures += rn.se != root.se || rn.sig != root.sig + (uint64_t)up;
+        }
+    }
+    return failures;
+}
+
+static unsigned row_calls;
+static const float *next_row(void)
+{
+    static const float rows[][3] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}};
+    return rows[row_calls++ % 3u];
+}
+
+static int check_side_effects(void)
+{
+    const x87_vec3_t row = x87_load3(next_row());
+    int failures = (row_calls != 1u);
+    for (int i = 0; i < 3; ++i) failures += !eq80(row.k[i], x87_from_i32(i + 1));
+
+    fenv_t saved;
+    if (feholdexcept(&saved) != 0) return failures + 1;
+    const x87_ctx_t ctx = x87_ctx_default();
+    const x87_float80_t two = x87_from_i32(2);
+    const x87_float80_t three = x87_from_i32(3);
+    volatile x87_float80_t result = x87_sqrt(ctx, two);
+    failures += fetestexcept(FE_ALL_EXCEPT) != 0;
+    result = x87_sqrt(x87_ctx_make(X87_PREC_53, X87_ROUND_DOWN), two);
+    failures += fetestexcept(FE_ALL_EXCEPT) != 0;
+    result = x87_atan2(ctx, two, three);
+    failures += fetestexcept(FE_ALL_EXCEPT) != 0;
+    (void)result;
+    fesetenv(&saved);
+    return failures;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -267,6 +327,8 @@ int main(void)
     failures += check_conversions_and_generic();
     failures += check_specials_and_unsupported();
     failures += check_host_rounding_invariance();
+    failures += check_sqrt_boundaries();
+    failures += check_side_effects();
     if (failures != 0) {
         fprintf(stderr, "test_ext80: %d failure(s)\n", failures);
         return 1;

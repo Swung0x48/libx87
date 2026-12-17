@@ -15,6 +15,31 @@ static bool eq80(x87_float80_t a, x87_float80_t b)
     return a.se == b.se && a.sig == b.sig;
 }
 
+static int check_exp_limits(void)
+{
+    int failures = 0;
+    const x87_float80_t inf = x87_from_bits(0x7fffu, UINT64_C(1) << 63);
+    const x87_float80_t huge = x87_from_bits(0x7ffeu, UINT64_MAX);
+    const x87_float80_t zero = x87_from_i32(0);
+    for (int mode = 0; mode < 4; ++mode) {
+        x87_state_t st;
+        x87_state_init(&st, X87_PREC_64, (x87_round_t)mode);
+        failures += !eq80(x87_state_exp(&st, inf), inf);
+        failures += !eq80(x87_state_exp(&st, x87_neg(inf)), zero);
+        failures += x87_state_get_exceptions(&st) != 0u;
+        const x87_float80_t high = mode == X87_ROUND_DOWN || mode == X87_ROUND_TO_ZERO ? huge : inf;
+        const x87_float80_t low = mode == X87_ROUND_UP ? x87_from_bits(0u, 1u) : zero;
+        failures += !eq80(x87_state_exp(&st, huge), high);
+        failures += !eq80(x87_exp(st.ctx, huge), high);
+        failures += x87_state_get_exceptions(&st) != (X87_EXC_OVERFLOW | X87_EXC_INEXACT);
+        x87_state_clear_exceptions(&st);
+        failures += !eq80(x87_state_exp(&st, x87_neg(huge)), low);
+        failures += !eq80(x87_exp(st.ctx, x87_neg(huge)), low);
+        failures += x87_state_get_exceptions(&st) != (X87_EXC_UNDERFLOW | X87_EXC_INEXACT);
+    }
+    return failures;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -91,6 +116,7 @@ int main(void)
     failures += (x87_multiply_float(1.5f, -4.0f) != -6.0f);
     failures += !isnan(x87_multiply_float(0.0f, INFINITY));
     failures += !eq80(x87_state_exp(&st, zero), one);
+    failures += check_exp_limits();
 
     /* Hardware control word enter/leave round-trip */
     const uint16_t saved = x87_hw_enter_extended();

@@ -264,6 +264,8 @@ static inline x87_float80_t x87_round_f64(x87_ctx_t ctx, x87_float80_t a)
 /* ── Stateful x87 API (accumulated exception flags & optional native x87) ─ */
 
 void x87_state_init(x87_state_t *st, x87_prec_t prec, x87_round_t round);
+/* Native x86-32 instructions update hardware status only. The state
+ * accumulates software exceptions, including any software fallbacks. */
 void x87_state_init_native(x87_state_t *st, x87_prec_t prec, x87_round_t round,
                            bool native_arithmetic, bool native_transcendental);
 void x87_state_set_precision(x87_state_t *st, x87_prec_t prec);
@@ -438,8 +440,29 @@ typedef struct x87_vec3 {
     uint32_t: x87_from_u32,               \
     uint64_t: x87_from_u64)(value)
 
-#define x87_load3(p) \
-    ((x87_vec3_t){{x87_load((p)[0]), x87_load((p)[1]), x87_load((p)[2])}})
+/* Select on the unevaluated element type and evaluate the pointer once. */
+#define X87_DEFINE_LOAD3(suffix, type)                                       \
+    static inline x87_vec3_t x87_load3_##suffix(const volatile type *p)      \
+    {                                                                        \
+        x87_vec3_t v;                                                        \
+        for (unsigned i = 0; i < 3u; ++i) v.k[i] = x87_from_##suffix(p[i]); \
+        return v;                                                            \
+    }
+X87_DEFINE_LOAD3(f32, float)
+X87_DEFINE_LOAD3(f64, double)
+X87_DEFINE_LOAD3(i32, int32_t)
+X87_DEFINE_LOAD3(i64, int64_t)
+X87_DEFINE_LOAD3(u32, uint32_t)
+X87_DEFINE_LOAD3(u64, uint64_t)
+#undef X87_DEFINE_LOAD3
+
+#define x87_load3(p) _Generic((p)[0], \
+    float:    x87_load3_f32,          \
+    double:   x87_load3_f64,          \
+    int32_t:  x87_load3_i32,          \
+    int64_t:  x87_load3_i64,          \
+    uint32_t: x87_load3_u32,          \
+    uint64_t: x87_load3_u64)(p)
 
 #define x87_store(ctx, out, value) \
     ((void)(*(out) = _Generic((out), float *: x87_to_f32, double *: x87_to_f64)((ctx), (value))))

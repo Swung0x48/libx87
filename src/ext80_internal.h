@@ -214,10 +214,7 @@ x87_float80_t x87_sin_f(x87_ctx_t ctx, x87_float80_t a, bool *out_of_range, unsi
 x87_float80_t x87_cos_f(x87_ctx_t ctx, x87_float80_t a, bool *out_of_range, unsigned *flags);
 x87_float80_t x87_tan_f(x87_ctx_t ctx, x87_float80_t a, bool *out_of_range, unsigned *flags);
 x87_float80_t x87_atan2_f(x87_ctx_t ctx, x87_float80_t y, x87_float80_t x, unsigned *flags);
-x87_float80_t x87_asin_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags);
-x87_float80_t x87_acos_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags);
 x87_float80_t x87_f2xm1_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags);
 x87_float80_t x87_fyl2x_f(x87_ctx_t ctx, x87_float80_t x, x87_float80_t y, unsigned *flags);
-x87_float80_t x87_exp_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags);
 
 #endif /* LIBX87_EXT80_INTERNAL_H */

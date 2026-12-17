@@ -10,7 +10,6 @@
 #ifndef LIBX87_DETAIL_FAST_H
 #define LIBX87_DETAIL_FAST_H
 
-#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -434,75 +433,67 @@ static inline bool x87_fast_div(x87_float80_t a, x87_float80_t b,
     return x87_fast_round_pack(sign, exp, q, rest, out, inexact_out);
 }
 
+/* Floor sqrt(N) and rounding bits, for 2^126 <= N < 2^128. Keep the
+ * estimate integer-only so even inexact roots leave the host fenv alone. */
+static inline uint64_t x87_fast_sqrt_parts(uint64_t sig, unsigned odd, uint64_t *rest)
+{
+    const uint64_t hi = odd ? sig : (sig >> 1);
+    const uint64_t lo = odd ? 0u : (sig << 63);
+
+    /* x = hi / 2^64 in [1/4, 1). Seed 1/sqrt(x) at bin midpoints:
+     * round(128 / sqrt((i + 0.5) / 64)), i = 16..63. The initial relative
+     * error is below 2%. Four Newton steps r *= (3 - x*r*r)/2 in Q2.62
+     * leave only a few low bits to correct against the exact square. */
+    static const uint8_t seeds[48] = {
+        252, 245, 238, 232, 226, 221, 216, 211, 207, 203, 199, 195,
+        192, 189, 185, 182, 180, 177, 174, 172, 169, 167, 165, 163,
+        161, 159, 157, 155, 154, 152, 150, 149, 147, 146, 144, 143,
+        141, 140, 139, 137, 136, 135, 134, 133, 132, 131, 130, 129,
+    };
+    uint64_t r = (uint64_t)seeds[(hi >> 58) - 16u] << 55;
+    for (unsigned i = 0; i < 3u; ++i) {
+        const uint64_t xr = x87_fast_mul64(hi, r).hi;
+        const uint64_t xrr = x87_fast_mul64(xr, r).hi; /* Q4.60 */
+        r = x87_fast_mul64(r, (UINT64_C(3) << 60) - xrr).hi << 3;
+    }
+    /* Retain the low product bits in the final refinement. */
+    {
+        const uint64_t xr = x87_fast_mul64(hi, r).hi;
+        const x87_fast_u128_t prod = x87_fast_mul64(xr, r);
+        const uint64_t xrr = (prod.hi << 2) | (prod.lo >> 62);
+        const x87_fast_u128_t step = x87_fast_mul64(r, (UINT64_C(3) << 62) - xrr);
+        r = (step.hi << 1) | (step.lo >> 63);
+    }
+    const x87_fast_u128_t root = x87_fast_mul64(hi, r);
+    uint64_t q = (root.hi >> 62) ? UINT64_MAX : ((root.hi << 2) | (root.lo >> 62));
+    x87_fast_u128_t square = x87_fast_mul64(q, q);
+    while (square.hi > hi || (square.hi == hi && square.lo > lo)) {
+        --q;
+        square = x87_fast_mul64(q, q);
+    }
+    uint64_t rem_lo = lo - square.lo;
+    uint64_t rem_hi = hi - square.hi - (uint64_t)(lo < square.lo);
+    while (q < UINT64_MAX) {
+        const uint64_t step_hi = q >> 63;
+        const uint64_t step_lo = (q << 1) | 1u;
+        if (rem_hi < step_hi || (rem_hi == step_hi && rem_lo < step_lo)) break;
+        rem_hi -= step_hi + (uint64_t)(rem_lo < step_lo);
+        rem_lo -= step_lo;
+        ++q;
+    }
+    /* sqrt(N) > q + 1/2 iff the integer remainder exceeds q. */
+    *rest = (rem_hi || rem_lo > q) ? ((UINT64_C(1) << 63) | 1u) : (uint64_t)(rem_lo != 0u);
+    return q;
+}
+
 static inline bool x87_fast_sqrt(x87_float80_t a, x87_float80_t *out, bool *inexact_out)
 {
-#if defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__aarch64__))
     if ((a.se & 0x8000u) != 0u || !x87_fast_is_normal(a)) return false;
-    __extension__ typedef unsigned __int128 x87_u128_native;
-    const int e_unb = (int)a.se - 0x3fff;
-    x87_u128_native N;
-    int res_exp;
-    if ((e_unb & 1) == 0) {
-        N = (x87_u128_native)a.sig << 63;
-        res_exp = (e_unb >> 1) + 0x3fff;
-    } else {
-        N = (x87_u128_native)a.sig << 64;
-        res_exp = ((e_unb - 1) >> 1) + 0x3fff;
-    }
-    const double approx = sqrt((double)(uint64_t)(N >> 64)) * 4294967296.0;
-    const double inv_2q = 0.5 / approx;
-    const uint64_t ibit = UINT64_C(1) << 63;
-    uint64_t q = (approx >= 18446744073709551616.0) ? UINT64_MAX
-               : (approx < 9223372036854775808.0) ? ibit
-               : (uint64_t)approx;
-
-    x87_u128_native q2 = (x87_u128_native)q * (x87_u128_native)q;
-    if (q2 < N) {
-        const x87_u128_native diff = N - q2;
-        const double diff_d = (double)(uint64_t)(diff >> 64) * 18446744073709551616.0 + (double)(uint64_t)diff;
-        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
-        q = (delta > UINT64_MAX - q) ? UINT64_MAX : (q + delta);
-    } else if (N < q2) {
-        const x87_u128_native diff = q2 - N;
-        const double diff_d = (double)(uint64_t)(diff >> 64) * 18446744073709551616.0 + (double)(uint64_t)diff;
-        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
-        q = (delta >= q - ibit) ? ibit : (q - delta);
-    }
-
-    q2 = (x87_u128_native)q * (x87_u128_native)q;
-    while (N < q2) {
-        q2 -= ((x87_u128_native)q << 1) - 1u;
-        --q;
-    }
-    x87_u128_native rem = N - q2;
-    while (q < UINT64_MAX) {
-        const x87_u128_native step = ((x87_u128_native)q << 1) | 1u;
-        if (step <= rem) {
-            rem -= step;
-            ++q;
-        } else {
-            break;
-        }
-    }
-    if (rem != 0u) {
-        if (inexact_out) *inexact_out = true;
-        if (rem > (x87_u128_native)q) {
-            ++q;
-            if (q == 0u) {
-                q = ibit;
-                ++res_exp;
-            }
-        }
-    }
-    out->sig = q;
-    out->se = (uint16_t)res_exp;
-    return true;
-#else
-    (void)a;
-    (void)out;
-    (void)inexact_out;
-    return false;
-#endif
+    const int e = (int)a.se - 0x3fff;
+    const unsigned odd = (unsigned)e & 1u;
+    uint64_t rest;
+    const uint64_t q = x87_fast_sqrt_parts(a.sig, odd, &rest);
+    return x87_fast_round_pack(0u, (e - (int)odd) / 2 + 0x3fff, q, rest, out, inexact_out);
 }
 
 #endif /* LIBX87_DETAIL_FAST_H */

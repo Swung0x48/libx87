@@ -418,13 +418,13 @@ static x87_u128_t ext80_mag_to_q126(int exp_unb, uint64_t sig)
 }
 
 /* Reciprocal 1 / b in Q2.126 for b in [1.0, 2.0].
- * 1 Newton-Raphson step from binary64 (~52-bit) seed reaches >= 102-bit
- * accuracy under all 4 host rounding modes using 4 multiplies (2x q126_mul_hi64). */
+ * One 64-bit division gives a Q1.31 seed. Refine with high products
+ * before the full-width Newton step, without touching the host fenv. */
 static inline x87_u128_t q126_recip_1_2(x87_u128_t b)
 {
-    const double bd = (double)b.hi * (1.0 / 4611686018427387904.0);
-    const double rd = 1.0 / bd;
-    const uint64_t r0_hi = (uint64_t)(rd * 4611686018427387904.0);
+    const uint64_t seed = ((UINT64_C(1) << 62) / (b.hi >> 31)) << 31; /* Q2.62 */
+    const uint64_t bs = q64_mul(b.hi, seed); /* Q4.60 */
+    const uint64_t r0_hi = q64_mul(seed, (UINT64_C(2) << 60) - bs) << 4;
     const x87_u128_t br = q126_mul_hi64(b, r0_hi);
     const x87_u128_t two_minus_br = u128_sub(Q126_TWO, br);
     return q126_mul_hi64(two_minus_br, r0_hi);
@@ -881,98 +881,72 @@ x87_float80_t x87_atan2_f(x87_ctx_t ctx, x87_float80_t y, x87_float80_t x, unsig
 
 /* ── MSVC CRT x87 asin / acos ───────────────────────────────────────────── */
 
-enum x87_unit_domain_e { UNIT_INSIDE, UNIT_PLUS_ONE, UNIT_MINUS_ONE, UNIT_NAN, UNIT_OUTSIDE };
+enum x87_unit_domain_e { UNIT_INSIDE, UNIT_ENDPOINT, UNIT_NAN, UNIT_OUTSIDE };
 
-static enum x87_unit_domain_e classify_unit_domain(x87_ctx_t rt, x87_float80_t a, unsigned *flags)
+static enum x87_unit_domain_e classify_unit_domain(x87_state_t *rt, x87_float80_t a)
 {
-    const double rounded = x87_to_f64_f(rt, a, flags);
+    const double rounded = x87_state_store_f64(rt, a);
     uint64_t bits;
     memcpy(&bits, &rounded, sizeof(bits));
     const uint32_t exp = (uint32_t)((bits >> 52) & 0x7ffu);
     const uint64_t frac = bits & UINT64_C(0xfffffffffffff);
     if (exp < 0x3ffu) return UNIT_INSIDE;
-    if (exp == 0x3ffu && frac == 0u) return (bits >> 63) ? UNIT_MINUS_ONE : UNIT_PLUS_ONE;
+    if (exp == 0x3ffu && frac == 0u) return UNIT_ENDPOINT;
     if (exp == 0x7ffu && frac != 0u) return UNIT_NAN;
     return UNIT_OUTSIDE;
 }
 
-static x87_float80_t x87_unit_root(x87_ctx_t rt, x87_float80_t a, unsigned *flags)
-{
-    const x87_float80_t one = x87_from_bits(0x3fffu, X87_IBIT);
-    return x87_sqrt_f(rt,
-                      x87_mul_f(rt, x87_add_f(rt, one, a, 0u, flags),
-                                x87_add_f(rt, one, a, 1u, flags), flags),
-                      flags);
-}
-
-static x87_float80_t x87_crt_finish(x87_ctx_t caller, x87_ctx_t rt, x87_float80_t res, unsigned *flags)
-{
-    if (caller.prec != X87_PREC_53 || caller.round != X87_ROUND_NEAREST) {
-        return x87_from_f64_f(x87_to_f64_f(rt, res, flags), flags);
-    }
-    return res;
-}
-
-x87_float80_t x87_asin_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags)
+/* Use one CRT sequence for software and native execution. Classification
+ * uses the rounded binary64 value, but unsupported encodings must be caught
+ * first: quieting the original significand alone could produce a finite value. */
+static x87_float80_t x87_crt_arc(x87_state_t *st, x87_float80_t a, bool cosine)
 {
     if (x87_is_unsupported(a)) {
-        x87_raise(flags, X87_EXC_INVALID);
+        x87_raise(&st->flags, X87_EXC_INVALID);
         return x87_default_nan();
     }
-    const x87_ctx_t rt = x87_ctx_make((x87_prec_t)ctx.prec, X87_ROUND_NEAREST);
-    unsigned rt_flags = 0u;
+    x87_state_t rt = *st;
+    rt.ctx = x87_ctx_make((x87_prec_t)st->ctx.prec, X87_ROUND_NEAREST);
+    x87_state_clear_exceptions(&rt);
     x87_float80_t res;
-    switch (classify_unit_domain(rt, a, &rt_flags)) {
-    case UNIT_INSIDE:
-        res = x87_atan2_f(rt, a, x87_unit_root(rt, a, &rt_flags), &rt_flags);
+    switch (classify_unit_domain(&rt, a)) {
+    case UNIT_INSIDE: {
+        const x87_float80_t one = x87_from_bits(0x3fffu, X87_IBIT);
+        const x87_float80_t plus = x87_state_add(&rt, one, a);
+        const x87_float80_t minus = x87_state_sub(&rt, one, a);
+        const x87_float80_t root = x87_state_sqrt(&rt, x87_state_mul(&rt, plus, minus));
+        res = cosine ? x87_state_atan2(&rt, root, a) : x87_state_atan2(&rt, a, root);
         break;
-    case UNIT_PLUS_ONE:
-        res = x87_from_bits(0x3fffu, UINT64_C(0xc90fdaa22168c235));
-        break;
-    case UNIT_MINUS_ONE:
-        res = x87_from_bits(0xbfffu, UINT64_C(0xc90fdaa22168c235));
+    }
+    case UNIT_ENDPOINT:
+        if (cosine) {
+            res = (a.se & 0x8000u) ? x87_pi(rt.ctx) : x87_from_bits(0u, 0u);
+        } else {
+            res = x87_from_bits((uint16_t)((a.se & 0x8000u) | 0x3fffu), x87_pi(rt.ctx).sig);
+        }
         break;
     case UNIT_NAN:
-        x87_raise(flags, rt_flags);
-        return x87_quiet_nan_f(a, flags);
+        x87_raise(&st->flags, x87_state_get_exceptions(&rt));
+        return x87_quiet_nan_f(a, &st->flags);
     default:
-        x87_raise(flags, X87_EXC_INVALID | rt_flags);
+        x87_raise(&st->flags, X87_EXC_INVALID | x87_state_get_exceptions(&rt));
         return x87_default_nan();
     }
-    res = x87_crt_finish(ctx, rt, res, &rt_flags);
-    x87_raise(flags, rt_flags);
+    if (st->ctx.prec != X87_PREC_53 || st->ctx.round != X87_ROUND_NEAREST) {
+        res = x87_state_load_f64(&rt, x87_state_store_f64(&rt, res));
+    }
+    x87_raise(&st->flags, x87_state_get_exceptions(&rt));
     return res;
 }
 
-x87_float80_t x87_acos_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags)
+x87_float80_t x87_state_asin(x87_state_t *st, x87_float80_t a)
 {
-    if (x87_is_unsupported(a)) {
-        x87_raise(flags, X87_EXC_INVALID);
-        return x87_default_nan();
-    }
-    const x87_ctx_t rt = x87_ctx_make((x87_prec_t)ctx.prec, X87_ROUND_NEAREST);
-    unsigned rt_flags = 0u;
-    x87_float80_t res;
-    switch (classify_unit_domain(rt, a, &rt_flags)) {
-    case UNIT_INSIDE:
-        res = x87_atan2_f(rt, x87_unit_root(rt, a, &rt_flags), a, &rt_flags);
-        break;
-    case UNIT_PLUS_ONE:
-        res = x87_from_bits(0u, 0u);
-        break;
-    case UNIT_MINUS_ONE:
-        res = x87_from_bits(0x4000u, UINT64_C(0xc90fdaa22168c235));
-        break;
-    case UNIT_NAN:
-        x87_raise(flags, rt_flags);
-        return x87_quiet_nan_f(a, flags);
-    default:
-        x87_raise(flags, X87_EXC_INVALID | rt_flags);
-        return x87_default_nan();
-    }
-    res = x87_crt_finish(ctx, rt, res, &rt_flags);
-    x87_raise(flags, rt_flags);
-    return res;
+    return x87_crt_arc(st, a, false);
+}
+
+x87_float80_t x87_state_acos(x87_state_t *st, x87_float80_t a)
+{
+    return x87_crt_arc(st, a, true);
 }
 
 /* ── f2xm1 ──────────────────────────────────────────────────────────────── */
@@ -1282,22 +1256,29 @@ x87_float80_t x87_fyl2x_f(x87_ctx_t ctx, x87_float80_t x, x87_float80_t y, unsig
 
 /* ── exp ────────────────────────────────────────────────────────────────── */
 
-x87_float80_t x87_exp_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags)
+x87_float80_t x87_state_exp(x87_state_t *st, x87_float80_t a)
 {
     if (x87_is_unsupported(a)) {
-        x87_raise(flags, X87_EXC_INVALID);
+        x87_raise(&st->flags, X87_EXC_INVALID);
         return x87_default_nan();
     }
-    if (x87_is_nan(a)) return x87_quiet_nan_f(a, flags);
-    if (x87_is_inf(a)) {
-        return (a.se & 0x8000u) ? x87_from_bits(0u, 0u) : a;
+    if (x87_is_nan(a)) return x87_quiet_nan_f(a, &st->flags);
+    const bool negative = (a.se & 0x8000u) != 0u;
+    if (x87_is_inf(a)) return negative ? x87_from_bits(0u, 0u) : a;
+
+    /* At |x| >= 2^14, exp(x) is beyond either end of the ext80 range,
+     * even allowing for subnormals. Round as FSCALE would, without first
+     * overflowing x * log2(e) and then subtracting infinities. */
+    if ((a.se & 0x7fffu) >= 0x3fffu + 14u) {
+        const x87_ctx_t full = x87_ctx_make(X87_PREC_64, (x87_round_t)st->ctx.round);
+        return x87_round_pack_f(full, 0u, negative ? -100 : 0x7fff, X87_IBIT, 0u, &st->flags);
     }
-    const x87_float80_t t = x87_mul_f(ctx, a, x87_log2e(ctx), flags);
-    const x87_float80_t k = x87_round_int_f(ctx, t, flags);
-    const x87_float80_t frac = x87_add_f(ctx, t, k, 1u, flags);
+    const x87_float80_t t = x87_state_mul(st, a, x87_state_log2e(st));
+    const x87_float80_t k = x87_state_round_int(st, t);
+    const x87_float80_t frac = x87_state_sub(st, t, k);
     const x87_float80_t one = x87_from_bits(0x3fffu, X87_IBIT);
-    const x87_float80_t y = x87_add_f(ctx, x87_f2xm1_f(ctx, frac, flags), one, 0u, flags);
-    return x87_scale_f(ctx, y, k, flags);
+    const x87_float80_t y = x87_state_add(st, x87_state_f2xm1(st, frac), one);
+    return x87_state_scale(st, y, k);
 }
 
 /* ── Public stateless wrappers ──────────────────────────────────────────── */
@@ -1339,12 +1320,14 @@ x87_float80_t x87_atan2(x87_ctx_t ctx, x87_float80_t y, x87_float80_t x)
 
 x87_float80_t x87_asin(x87_ctx_t ctx, x87_float80_t a)
 {
-    return x87_asin_f(ctx, a, NULL);
+    x87_state_t st = {ctx, 0u, false, false, false};
+    return x87_state_asin(&st, a);
 }
 
 x87_float80_t x87_acos(x87_ctx_t ctx, x87_float80_t a)
 {
-    return x87_acos_f(ctx, a, NULL);
+    x87_state_t st = {ctx, 0u, false, false, false};
+    return x87_state_acos(&st, a);
 }
 
 x87_float80_t x87_f2xm1(x87_ctx_t ctx, x87_float80_t a)
@@ -1359,5 +1342,6 @@ x87_float80_t x87_fyl2x(x87_ctx_t ctx, x87_float80_t x, x87_float80_t y)
 
 x87_float80_t x87_exp(x87_ctx_t ctx, x87_float80_t a)
 {
-    return x87_exp_f(ctx, a, NULL);
+    x87_state_t st = {ctx, 0u, false, false, false};
+    return x87_state_exp(&st, a);
 }

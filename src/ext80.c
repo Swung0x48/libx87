@@ -4,7 +4,6 @@
 #include "ext80_internal.h"
 
 #include <fenv.h>
-#include <math.h>
 
 /* ── Host fenv context ──────────────────────────────────────────────────── */
 
@@ -667,55 +666,10 @@ x87_float80_t x87_sqrt_f(x87_ctx_t ctx, x87_float80_t a, unsigned *flags)
     uint64_t sig;
     x87_norm_finite_f(a, &exp_n, &sig, flags);
     const int e_unb = exp_n - 0x3fff;
-    x87_u128_t N;
-    int res_exp;
-    if ((e_unb & 1) == 0) {
-        N = u128_make(sig >> 1, sig << 63);
-        res_exp = (e_unb >> 1) + 0x3fff;
-    } else {
-        N = u128_make(sig, 0u);
-        res_exp = ((e_unb - 1) >> 1) + 0x3fff;
-    }
-    const double approx = sqrt((double)N.hi) * 4294967296.0;
-    const double inv_2q = 0.5 / approx;
-    uint64_t q = (approx >= 18446744073709551616.0) ? UINT64_MAX
-               : (approx < 9223372036854775808.0) ? X87_IBIT
-               : (uint64_t)approx;
-
-    x87_u128_t q2 = u128_mul64(q, q);
-    if (u128_lt(q2, N)) {
-        const x87_u128_t diff = u128_sub(N, q2);
-        const double diff_d = (double)diff.hi * 18446744073709551616.0 + (double)diff.lo;
-        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
-        q = (delta > UINT64_MAX - q) ? UINT64_MAX : (q + delta);
-    } else if (u128_lt(N, q2)) {
-        const x87_u128_t diff = u128_sub(q2, N);
-        const double diff_d = (double)diff.hi * 18446744073709551616.0 + (double)diff.lo;
-        const uint64_t delta = (uint64_t)(diff_d * inv_2q);
-        q = (delta >= q - X87_IBIT) ? X87_IBIT : (q - delta);
-    }
-
-    q2 = u128_mul64(q, q);
-    while (u128_lt(N, q2)) {
-        const x87_u128_t step = u128_make(q >> 63, (q << 1) - 1u);
-        q2 = u128_sub(q2, step);
-        --q;
-    }
-    x87_u128_t rem = u128_sub(N, q2);
-    while (q < UINT64_MAX) {
-        const x87_u128_t step = u128_make(q >> 63, (q << 1) | 1u);
-        if (u128_le(step, rem)) {
-            rem = u128_sub(rem, step);
-            ++q;
-        } else {
-            break;
-        }
-    }
-    uint64_t rest = 0u;
-    if (rem.hi != 0u || rem.lo != 0u) {
-        const bool above_half = (rem.hi != 0u) || (rem.lo > q);
-        rest = above_half ? ((UINT64_C(1) << 63) | 1u) : 1u;
-    }
+    const unsigned odd = (unsigned)e_unb & 1u;
+    const int res_exp = (e_unb - (int)odd) / 2 + 0x3fff;
+    uint64_t rest;
+    const uint64_t q = x87_fast_sqrt_parts(sig, odd, &rest);
     return x87_round_pack_f(ctx, 0u, res_exp, q, rest, flags);
 }
 

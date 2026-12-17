@@ -68,6 +68,17 @@ int main(void)
     x87_state_set_rounding(&sw, X87_ROUND_UP);
     failures += !eq80(x87_state_div(&arith, one, three), x87_state_div(&sw, one, three));
 
+    /* Invalid ext80 encodings must be rejected before CRT domain classification. */
+    const x87_float80_t bad = x87_from_bits(0x3fffu, 0u);
+    const x87_float80_t dnan = x87_from_bits(0xffffu, UINT64_C(0xc000000000000000));
+    x87_state_set_precision(&trans, X87_PREC_53);
+    x87_state_clear_exceptions(&trans);
+    failures += !eq80(x87_state_asin(&trans, bad), dnan);
+    failures += x87_state_get_exceptions(&trans) != X87_EXC_INVALID;
+    x87_state_clear_exceptions(&trans);
+    failures += !eq80(x87_state_acos(&trans, bad), dnan);
+    failures += x87_state_get_exceptions(&trans) != X87_EXC_INVALID;
+
     write_cw(saved);
     if (failures != 0) {
         fprintf(stderr, "test_native: %d failure(s)\n", failures);
