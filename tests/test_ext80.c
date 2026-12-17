@@ -18,10 +18,8 @@ static bool eq80(x87_float80_t a, x87_float80_t b)
 static int check_layout_and_bytes(void)
 {
     int failures = 0;
-    if (offsetof(x87_float80_t, sig) != 0u || offsetof(x87_float80_t, se) != 8u) {
-        fprintf(stderr, "FAIL: unexpected x87_float80_t layout\n");
-        return 1;
-    }
+    _Static_assert(offsetof(x87_float80_t, sig) == 0u, "unexpected significand offset");
+    _Static_assert(offsetof(x87_float80_t, se) == 8u, "unexpected sign/exponent offset");
 
     const x87_ctx_t ctx = x87_ctx_default();
     const x87_float80_t one = x87_load(1);
