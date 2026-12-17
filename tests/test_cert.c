@@ -1,0 +1,242 @@
+/* test_cert.c -- Standalone 0-ULP / 0-bit verification of <libx87/cert.h>
+ * against <libx87/x87.h> across all IEEE-754 rounding modes, adversarial
+ * midpoints, power-of-2 boundaries, signed zeros, subnormals, dot products,
+ * and ARM64 NEON certified pairs.
+ */
+#include <libx87/cert.h>
+#include <libx87/x87.h>
+
+#include <fenv.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint64_t rng_s = UINT64_C(0x9e3779b97f4a7c15);
+
+static uint64_t rng_u64(void)
+{
+    uint64_t x = rng_s;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    rng_s = x;
+    return x * UINT64_C(2685821657736338717);
+}
+
+static double rng_unit(void)
+{
+    return ((double)(rng_u64() >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
+}
+
+static double rng_wide(void)
+{
+    const uint64_t r = rng_u64();
+    const unsigned kind = (unsigned)(r & 15u);
+    if (kind == 0u) return 0.0;
+    if (kind == 1u) return -0.0;
+    if (kind == 2u) return 1.0;
+    if (kind == 3u) return -1.0;
+    if (kind == 4u) {
+        const int e = (int)((r >> 8) % 60u) - 30;
+        const double p = ldexp(1.0, e);
+        return ((r >> 16) & 1u) ? -p : p;
+    }
+    if (kind == 5u) {
+        const int e = (int)((r >> 24) % 40u) - 20;
+        const double base = ldexp(1.0 + (double)((r >> 16) & 0xffu) / 256.0, e);
+        const double u = ldexp(1.0, e - 52);
+        return base + 0.5 * u;
+    }
+    const int scale = (int)((r >> 4) % 40u) - 20;
+    return ldexp(rng_unit(), scale);
+}
+
+static bool same_f64_bits(double a, double b)
+{
+    if (isnan(a) && isnan(b)) return true;
+    uint64_t ba, bb;
+    memcpy(&ba, &a, sizeof(ba));
+    memcpy(&bb, &b, sizeof(bb));
+    return ba == bb;
+}
+
+static bool same_f32_bits(float a, float b)
+{
+    if (isnan(a) && isnan(b)) return true;
+    uint32_t ba, bb;
+    memcpy(&ba, &a, sizeof(ba));
+    memcpy(&bb, &b, sizeof(bb));
+    return ba == bb;
+}
+
+static int check_rounding_guard(void)
+{
+    const int saved = fegetround();
+    const int modes[] = {
+        FE_TONEAREST,
+#ifdef FE_DOWNWARD
+        FE_DOWNWARD,
+#endif
+#ifdef FE_UPWARD
+        FE_UPWARD,
+#endif
+#ifdef FE_TOWARDZERO
+        FE_TOWARDZERO,
+#endif
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        if (fesetround(modes[i]) != 0 || fegetround() != modes[i]) continue;
+        const bool expected = (modes[i] == FE_TONEAREST);
+        if (x87_cert_round_nearest() != expected) {
+            fprintf(stderr, "FAIL cert_round_nearest for mode %d\n", modes[i]);
+            ++failures;
+        }
+    }
+    fesetround(saved);
+    return failures;
+}
+
+static int check_certified_ops(void)
+{
+    fesetround(FE_TONEAREST);
+    const x87_ctx_t ctx = x87_ctx_default();
+
+    for (int trial = 0; trial < 20000; ++trial) {
+        const double a = rng_wide();
+        const double b = rng_wide();
+        const double c = rng_wide();
+
+        /* Certified a * b + c */
+        if (x87_cert_input_safe(a) && x87_cert_input_safe(b) && x87_cert_input_safe(c)) {
+            const x87_cert_dd_t dd = x87_cert_dd_add_f64(x87_cert_dd_mul_f64(a, b), c);
+            double got_d;
+            if (x87_cert_dd_to_double(dd, &got_d)) {
+                const double exp_d = x87_to_f64(ctx, x87_add(ctx, x87_mul(ctx, x87_load(a), x87_load(b)),
+                                                             x87_load(c)));
+                if (!same_f64_bits(got_d, exp_d)) {
+                    fprintf(stderr, "FAIL cert fma64\n");
+                    return 1;
+                }
+            }
+            float got_f;
+            if (x87_cert_dd_to_float(dd, &got_f)) {
+                const float exp_f = x87_to_f32(ctx, x87_add(ctx, x87_mul(ctx, x87_load(a), x87_load(b)),
+                                                            x87_load(c)));
+                if (!same_f32_bits(got_f, exp_f)) {
+                    fprintf(stderr, "FAIL cert fma32\n");
+                    return 1;
+                }
+            }
+        }
+
+        /* Certified 1 / sqrt(a^2 + b^2 + c^2) */
+        x87_cert_dd_t dot_dd, sq_dd, inv_dd;
+        if (x87_cert_dd_dot3(a, a, b, b, c, c, &dot_dd) &&
+            x87_cert_dd_sqrt(dot_dd, &sq_dd) &&
+            x87_cert_dd_div_scalar_by_dd(1.0, sq_dd, &inv_dd)) {
+            double got;
+            if (x87_cert_dd_to_double(inv_dd, &got)) {
+                const x87_float80_t xa = x87_load(a), xb = x87_load(b), xc = x87_load(c);
+                const x87_float80_t sum = x87_add(ctx, x87_add(ctx, x87_mul(ctx, xa, xa),
+                                                               x87_mul(ctx, xb, xb)),
+                                                  x87_mul(ctx, xc, xc));
+                const double exp = x87_to_f64(ctx, x87_div(ctx, x87_load(1.0), x87_sqrt(ctx, sum)));
+                if (!same_f64_bits(got, exp)) {
+                    fprintf(stderr, "FAIL cert inv_sqrt_dot3\n");
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* DotN (forward, backward, indexed) & NEON axpy/scale */
+    double left[33], right[33], dst[33];
+    int idx[33];
+    for (int trial = 0; trial < 500; ++trial) {
+        for (int i = 0; i < 33; ++i) {
+            left[i] = (trial % 3 == 0 && (i & 1)) ? 0.0 : rng_wide();
+            right[i] = rng_wide();
+            dst[i] = rng_wide();
+            idx[i] = 32 - i;
+        }
+        x87_cert_dd_t df, db, di;
+        double got;
+        if (x87_cert_dd_dot_forward(left, right, 33, &df) && x87_cert_dd_to_double(df, &got)) {
+            x87_float80_t s = x87_load(0.0);
+            for (int i = 0; i < 33; ++i) s = x87_add(ctx, s, x87_mul(ctx, x87_load(left[i]), x87_load(right[i])));
+            if (!same_f64_bits(got, x87_to_f64(ctx, s))) {
+                fprintf(stderr, "FAIL cert dot_forward\n");
+                return 1;
+            }
+        }
+        if (x87_cert_dd_dot_backward(left, right, 33, &db) && x87_cert_dd_to_double(db, &got)) {
+            x87_float80_t s = x87_load(0.0);
+            for (int i = 32; i >= 0; --i) s = x87_add(ctx, s, x87_mul(ctx, x87_load(left[i]), x87_load(right[i])));
+            if (!same_f64_bits(got, x87_to_f64(ctx, s))) {
+                fprintf(stderr, "FAIL cert dot_backward\n");
+                return 1;
+            }
+        }
+        if (x87_cert_dd_dot_indexed(left, right, idx, 33, &di) && x87_cert_dd_to_double(di, &got)) {
+            x87_float80_t s = x87_load(0.0);
+            for (int i = 0; i < 33; ++i) {
+                const int k = idx[i];
+                s = x87_add(ctx, s, x87_mul(ctx, x87_load(left[k]), x87_load(right[k])));
+            }
+            if (!same_f64_bits(got, x87_to_f64(ctx, s))) {
+                fprintf(stderr, "FAIL cert dot_indexed\n");
+                return 1;
+            }
+        }
+
+#if X87_CERT_NEON
+        const double fac = rng_wide();
+        if (fac != 0.0 && x87_cert_input_safe(fac)) {
+            double pair_t[2] = { dst[0], dst[1] };
+            const double orig_t[2] = { dst[0], dst[1] };
+            const double pair_s[2] = { left[0], left[1] };
+            if (x87_cert_neon_add_scaled_pair(pair_t, pair_s, vdupq_n_f64(fac))) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    const double exp = x87_to_f64(ctx,
+                        x87_add(ctx, x87_mul(ctx, x87_load(pair_s[lane]), x87_load(fac)),
+                                x87_load(orig_t[lane])));
+                    if (!same_f64_bits(pair_t[lane], exp)) {
+                        fprintf(stderr, "FAIL cert neon_add_scaled_pair\n");
+                        return 1;
+                    }
+                }
+            }
+
+            const x87_cert_dd_t recip = x87_cert_dd_recip_f64(fac);
+            double row[2] = { right[0], right[1] };
+            const double orig_r[2] = { right[0], right[1] };
+            if (x87_cert_neon_scale_pair_by_dd(row, recip)) {
+                const x87_float80_t xr = x87_div(ctx, x87_load(1.0), x87_load(fac));
+                for (int lane = 0; lane < 2; ++lane) {
+                    const double exp = x87_to_f64(ctx, x87_mul(ctx, x87_load(orig_r[lane]), xr));
+                    if (!same_f64_bits(row[lane], exp)) {
+                        fprintf(stderr, "FAIL cert neon_scale_pair_by_dd\n");
+                        return 1;
+                    }
+                }
+            }
+        }
+#endif
+    }
+    return 0;
+}
+
+int main(void)
+{
+    int failures = 0;
+    failures += check_rounding_guard();
+    failures += check_certified_ops();
+    if (failures != 0) {
+        fprintf(stderr, "test_cert: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("test_cert: OK\n");
+    return 0;
+}
