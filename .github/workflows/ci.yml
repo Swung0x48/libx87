@@ -79,3 +79,12 @@ jobs:
             -DCMAKE_PREFIX_PATH="${{ runner.temp }}/libx87"
           cmake --build "${{ runner.temp }}/consumer/build" --config ${{ matrix.build_type }}
           "${{ runner.temp }}/consumer/build/consumer" || "${{ runner.temp }}/consumer/build/${{ matrix.build_type }}/consumer.exe"
+
+      - name: Verify relocated pkg-config consumer
+        if: matrix.name == 'linux-gcc'
+        shell: bash
+        run: |
+          export PKG_CONFIG_PATH="${{ runner.temp }}/libx87/lib/pkgconfig"
+          cd "${{ runner.temp }}/consumer"
+          cc -std=c17 -ffp-contract=off -fno-fast-math main.c $(pkg-config --cflags --libs --static libx87) -o pc-consumer
+          ./pc-consumer

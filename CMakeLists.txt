@@ -17,6 +17,8 @@ option(LIBX87_INSTALL "Generate libx87 installation rules" ${LIBX87_IS_TOP_LEVEL
 option(LIBX87_BUILD_TESTS "Build libx87 unit tests" ${LIBX87_IS_TOP_LEVEL})
 option(LIBX87_ENABLE_LTO "Enable release LTO on Apple and MSVC toolchains" ON)
 
+include(GNUInstallDirs)
+
 add_library(libx87 STATIC
     src/ext80.c
     src/trans.c
@@ -27,7 +29,7 @@ add_library(libx87::x87 ALIAS libx87)
 target_compile_features(libx87 PRIVATE c_std_11)
 target_include_directories(libx87 PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 set_target_properties(libx87 PROPERTIES
     EXPORT_NAME x87
@@ -75,12 +77,22 @@ export(TARGETS libx87 NAMESPACE libx87::
 )
 
 if (LIBX87_INSTALL)
-    include(GNUInstallDirs)
     if (NOT MSVC)
         set(LIBX87_PC_LIBS_PRIVATE "-lm")
     else ()
         set(LIBX87_PC_LIBS_PRIVATE "")
     endif ()
+    # Derive paths from the installed .pc, including multiarch libdirs.
+    file(RELATIVE_PATH LIBX87_PC_PREFIX "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig"
+         "${CMAKE_INSTALL_PREFIX}")
+    string(REGEX REPLACE "/$" "" LIBX87_PC_PREFIX "${LIBX87_PC_PREFIX}")
+    foreach (dir LIBDIR INCLUDEDIR)
+        if (IS_ABSOLUTE "${CMAKE_INSTALL_${dir}}")
+            set(LIBX87_PC_${dir} "${CMAKE_INSTALL_${dir}}")
+        else ()
+            set(LIBX87_PC_${dir} "\${prefix}/${CMAKE_INSTALL_${dir}}")
+        endif ()
+    endforeach ()
     configure_file(cmake/libx87.pc.in "${CMAKE_CURRENT_BINARY_DIR}/libx87.pc" @ONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libx87.pc"
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
