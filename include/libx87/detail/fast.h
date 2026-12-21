@@ -257,7 +257,7 @@ static inline bool x87_fast_store_f64(x87_float80_t v, double *out, bool *inexac
     return true;
 }
 
-/* The leading bit of a product or aligned sum is in position 126 or 127. */
+/* The leading bit of a product is in position 126 or 127. */
 static inline bool x87_fast_normalize(unsigned sign, int exp, uint64_t hi, uint64_t lo,
                                       x87_float80_t *out, bool *inexact_out)
 {
@@ -300,25 +300,13 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
     const unsigned sign = (swap ? b_se : a_se) >> 15;
     const int gap = big_exp - lesser_exp;
 
-    if (((a_se ^ b_se) & 0x8000u) == 0u) {
-        x87_fast_u128_t aligned;
-        if (gap < 64) {
-            aligned.hi = (lesser_sig >> 1) >> gap;
-            aligned.lo = lesser_sig << (63 - gap);
-        } else {
-            aligned = x87_fast_shr_jam(x87_fast_u128_make(lesser_sig >> 1, lesser_sig << 63), gap);
-        }
-        const uint64_t lo = (big_sig << 63) + aligned.lo;
-        const uint64_t hi = (big_sig >> 1) + aligned.hi + (uint64_t)(lo < (big_sig << 63));
-        return x87_fast_normalize(sign, big_exp, hi, lo, out, inexact_out);
-    }
-
-    if (gap == 0 && big_sig == lesser_sig) {
-        out->sig = 0u;
-        out->se = 0u;
+    /* Even below a power of two, a gap above 65 is less than half an ulp. */
+    if (gap > 65) {
+        out->sig = big_sig;
+        out->se = swap ? b_se : a_se;
+        if (inexact_out) *inexact_out = true;
         return true;
     }
-
     x87_fast_u128_t aligned;
     if (gap < 64) {
         aligned.hi = lesser_sig >> gap;
@@ -326,8 +314,23 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
     } else {
         aligned = x87_fast_shr_jam(x87_fast_u128_make(lesser_sig, 0u), gap);
     }
+    if (((a_se ^ b_se) & 0x8000u) == 0u) {
+        const uint64_t sum = big_sig + aligned.hi;
+        if (sum >= big_sig)
+            return x87_fast_round_pack(sign, big_exp, sum, aligned.lo, out, inexact_out);
+        const uint64_t sig = (UINT64_C(1) << 63) | (sum >> 1);
+        /* The shifted-out bit is the midpoint and any lower bit breaks the tie. */
+        const uint64_t rest = (sum << 63) | (uint64_t)(aligned.lo != 0u);
+        return x87_fast_round_pack(sign, big_exp + 1, sig, rest, out, inexact_out);
+    }
+
     uint64_t lo = 0u - aligned.lo;
     uint64_t hi = big_sig - aligned.hi - (uint64_t)(aligned.lo != 0u);
+    if ((hi | lo) == 0u) {
+        out->sig = 0u;
+        out->se = 0u;
+        return true;
+    }
     const int shift = hi ? x87_fast_clz64(hi) : 64 + x87_fast_clz64(lo);
     if (shift >= 64) {
         hi = lo << (shift - 64);
