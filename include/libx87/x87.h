@@ -386,6 +386,25 @@ static inline x87_float80_t x87_state_mul(x87_state_t *st, x87_float80_t a, x87_
     return x87_state_mul_slow(st, a, b);
 }
 
+/* Keep the exact product of two binary32 inputs in an extended register. */
+static inline x87_float80_t x87_state_mul_f32(x87_state_t *st, float a, float b)
+{
+    x87_float80_t x, y;
+    if (!st->native_arithmetic && st->ctx.fast_64rn &&
+        x87_fast_load_f32(a, &x) && x87_fast_load_f32(b, &y)) {
+        const unsigned sign = (x.se ^ y.se) & 0x8000u;
+        if (!x.sig || !y.sig) return x87_from_bits((uint16_t)sign, 0u);
+        /* The 24-bit significands occupy the high bits of each 32-bit word. */
+        const uint64_t product = (x.sig >> 32) * (y.sig >> 32);
+        const unsigned carry = (unsigned)(product >> 63);
+        const unsigned exp = (x.se & 0x7fffu) + (y.se & 0x7fffu) - 0x3fffu + carry;
+        return x87_from_bits((uint16_t)(sign | exp), product << (1u - carry));
+    }
+    x = x87_state_load_f32(st, a);
+    y = x87_state_load_f32(st, b);
+    return x87_state_mul(st, x, y);
+}
+
 static inline x87_float80_t x87_state_div(x87_state_t *st, x87_float80_t a, x87_float80_t b)
 {
 #if defined(_M_IX86) || defined(__i386__)

@@ -37,6 +37,32 @@ static int check_add_alignment(void)
     return failures;
 }
 
+static int check_float_products(void)
+{
+    const uint32_t bits[] = { 0u, 0x80000000u, 1u, 0x00800000u, 0x3f800001u,
+                              0xbfffffffu, 0x7f7fffffu, 0x7f800000u, 0x7fc00001u };
+    const unsigned count = (unsigned)(sizeof(bits) / sizeof(bits[0]));
+    int failures = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = 0; j < count; ++j) {
+            float a, b;
+            memcpy(&a, &bits[i], sizeof(a));
+            memcpy(&b, &bits[j], sizeof(b));
+            for (int mode = 0; mode < 2; ++mode) {
+                x87_state_t fast, slow;
+                x87_state_init(&fast, mode ? X87_PREC_24 : X87_PREC_64,
+                               mode ? X87_ROUND_UP : X87_ROUND_NEAREST);
+                slow = fast;
+                const x87_float80_t x = x87_state_load_f32_slow(&slow, a);
+                const x87_float80_t y = x87_state_load_f32_slow(&slow, b);
+                failures += !eq80(x87_state_mul_f32(&fast, a, b), x87_state_mul_slow(&slow, x, y));
+                failures += x87_state_get_exceptions(&fast) != x87_state_get_exceptions(&slow);
+            }
+        }
+    }
+    return failures;
+}
+
 static int check_exp_limits(void)
 {
     int failures = 0;
@@ -175,6 +201,7 @@ int main(void)
     failures += !isnan(x87_multiply_float(0.0f, INFINITY));
     failures += !eq80(x87_state_exp(&st, zero), one);
     failures += check_add_alignment();
+    failures += check_float_products();
     failures += check_exp_limits();
 #if defined(_MSC_VER) && defined(_M_IX86)
     failures += check_extended_return();
