@@ -257,6 +257,16 @@ static inline bool x87_fast_store_f64(x87_float80_t v, double *out, bool *inexac
     return true;
 }
 
+/* The leading bit of a product or aligned sum is in position 126 or 127. */
+static inline bool x87_fast_normalize(unsigned sign, int exp, uint64_t hi, uint64_t lo,
+                                      x87_float80_t *out, bool *inexact_out)
+{
+    const unsigned carry = (unsigned)(hi >> 63);
+    const uint64_t sig = carry ? hi : (hi << 1) | (lo >> 63);
+    const uint64_t rest = carry ? lo : lo << 1;
+    return x87_fast_round_pack(sign, exp + (int)carry, sig, rest, out, inexact_out);
+}
+
 static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b,
                                 x87_float80_t *out, bool *inexact_out)
 {
@@ -282,79 +292,25 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
     const int b_exp = (int)(b_se & 0x7fffu);
     const uint64_t a_sig = a.sig;
     const uint64_t b_sig = b.sig;
-    const uint64_t swap = 0u - (uint64_t)((a_exp < b_exp) | ((a_exp == b_exp) & (a_sig < b_sig)));
-    const uint64_t big_sig = (a_sig & ~swap) | (b_sig & swap);
-    const uint64_t lesser_sig = (b_sig & ~swap) | (a_sig & swap);
-    const int big_exp = (int)(((uint64_t)(unsigned)a_exp & ~swap) | ((uint64_t)(unsigned)b_exp & swap));
-    const int lesser_exp = (int)(((uint64_t)(unsigned)b_exp & ~swap) | ((uint64_t)(unsigned)a_exp & swap));
-    const unsigned sign = (unsigned)((((uint64_t)a_se & ~swap) | ((uint64_t)b_se & swap)) >> 15) & 1u;
+    const bool swap = (a_exp < b_exp) | ((a_exp == b_exp) & (a_sig < b_sig));
+    const uint64_t big_sig = swap ? b_sig : a_sig;
+    const uint64_t lesser_sig = swap ? a_sig : b_sig;
+    const int big_exp = swap ? b_exp : a_exp;
+    const int lesser_exp = swap ? a_exp : b_exp;
+    const unsigned sign = (swap ? b_se : a_se) >> 15;
     const int gap = big_exp - lesser_exp;
 
-#if defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__aarch64__))
-    __extension__ typedef unsigned __int128 x87_u128_native;
-    if (((a_se ^ b_se) & 0x8000u) == 0u) {
-        x87_u128_native aligned;
-        if (gap < 64) {
-            aligned = ((x87_u128_native)lesser_sig << 63) >> gap;
-        } else if (gap < 127) {
-            const int s = gap - 63;
-            aligned = (x87_u128_native)(lesser_sig >> s) |
-                      (x87_u128_native)((lesser_sig << (64 - s)) != 0u);
-        } else {
-            aligned = (x87_u128_native)1u;
-        }
-        const x87_u128_native sum = ((x87_u128_native)big_sig << 63) + aligned;
-        const uint64_t hi = (uint64_t)(sum >> 64);
-        const uint64_t lo = (uint64_t)sum;
-        const uint64_t carry = hi >> 63;
-        const uint64_t keep = carry - 1u;
-        const uint64_t sig = (hi & ~keep) | (((hi << 1) | (lo >> 63)) & keep);
-        const uint64_t rest = (lo & ~keep) | ((lo << 1) & keep);
-        return x87_fast_round_pack(sign, big_exp + (int)carry, sig, rest, out, inexact_out);
-    }
-
-    if (gap == 0 && big_sig == lesser_sig) {
-        out->sig = 0u;
-        out->se = 0u;
-        return true;
-    }
-
-    x87_u128_native aligned;
-    if (gap < 64) {
-        aligned = ((x87_u128_native)lesser_sig << 64) >> gap;
-    } else if (gap < 128) {
-        const int s = gap - 64;
-        aligned = (x87_u128_native)(lesser_sig >> s) |
-                  (x87_u128_native)(s > 0 && (lesser_sig << (64 - s)) != 0u);
-    } else {
-        aligned = (x87_u128_native)1u;
-    }
-    const x87_u128_native diff = ((x87_u128_native)big_sig << 64) - aligned;
-    const uint64_t d_hi = (uint64_t)(diff >> 64);
-    const uint64_t d_lo = (uint64_t)diff;
-    const int shift = d_hi ? x87_fast_clz64(d_hi) : 64 + x87_fast_clz64(d_lo);
-    const x87_u128_native norm = diff << shift;
-    return x87_fast_round_pack(sign, big_exp - shift, (uint64_t)(norm >> 64), (uint64_t)norm,
-                               out, inexact_out);
-#else
     if (((a_se ^ b_se) & 0x8000u) == 0u) {
         x87_fast_u128_t aligned;
         if (gap < 64) {
-            const uint64_t lo_in = lesser_sig << 63;
-            const uint64_t hi_in = lesser_sig >> 1;
-            aligned.hi = hi_in >> gap;
-            aligned.lo = (lo_in >> gap) | ((hi_in << 1) << (63 - gap)) |
-                         (uint64_t)(((lo_in << 1) << (63 - gap)) != 0u);
+            aligned.hi = (lesser_sig >> 1) >> gap;
+            aligned.lo = lesser_sig << (63 - gap);
         } else {
             aligned = x87_fast_shr_jam(x87_fast_u128_make(lesser_sig >> 1, lesser_sig << 63), gap);
         }
         const uint64_t lo = (big_sig << 63) + aligned.lo;
         const uint64_t hi = (big_sig >> 1) + aligned.hi + (uint64_t)(lo < (big_sig << 63));
-        const uint64_t carry = hi >> 63;
-        const uint64_t keep = carry - 1u;
-        const uint64_t sig = (hi & ~keep) | (((hi << 1) | (lo >> 63)) & keep);
-        const uint64_t rest = (lo & ~keep) | ((lo << 1) & keep);
-        return x87_fast_round_pack(sign, big_exp + (int)carry, sig, rest, out, inexact_out);
+        return x87_fast_normalize(sign, big_exp, hi, lo, out, inexact_out);
     }
 
     if (gap == 0 && big_sig == lesser_sig) {
@@ -381,7 +337,6 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
         lo <<= shift;
     }
     return x87_fast_round_pack(sign, big_exp - shift, hi, lo, out, inexact_out);
-#endif
 }
 
 static inline bool x87_fast_mul(x87_float80_t a, x87_float80_t b,
@@ -396,11 +351,7 @@ static inline bool x87_fast_mul(x87_float80_t a, x87_float80_t b,
     }
     const int exp = (int)(a.se & 0x7fffu) + (int)(b.se & 0x7fffu) - 0x3fff;
     const x87_fast_u128_t p = x87_fast_mul64(a.sig, b.sig);
-    const uint64_t carry = p.hi >> 63;
-    const uint64_t keep = carry - 1u;
-    const uint64_t sig = (p.hi & ~keep) | (((p.hi << 1) | (p.lo >> 63)) & keep);
-    const uint64_t rest = (p.lo & ~keep) | ((p.lo << 1) & keep);
-    return x87_fast_round_pack(sign, exp + (int)carry, sig, rest, out, inexact_out);
+    return x87_fast_normalize(sign, exp, p.hi, p.lo, out, inexact_out);
 }
 
 static inline bool x87_fast_div(x87_float80_t a, x87_float80_t b,

@@ -15,6 +15,28 @@ static bool eq80(x87_float80_t a, x87_float80_t b)
     return a.se == b.se && a.sig == b.sig;
 }
 
+/* Check both sides of the word boundary, including halfway and sticky bits. */
+static int check_add_alignment(void)
+{
+    int failures = 0;
+    const x87_float80_t one = x87_from_i32(1);
+    const uint64_t top = UINT64_C(1) << 63;
+    for (unsigned gap = 62; gap <= 66; ++gap) {
+        for (unsigned bit = 0; bit <= 1; ++bit) {
+            const x87_float80_t v = x87_from_bits((uint16_t)(one.se - gap), top | bit);
+            for (unsigned neg = 0; neg <= 1; ++neg) {
+                x87_state_t fast, slow;
+                x87_state_init(&fast, X87_PREC_64, X87_ROUND_NEAREST);
+                slow = fast;
+                const x87_float80_t sum = x87_state_add(&fast, neg ? x87_neg(v) : v, one);
+                failures += !eq80(sum, x87_state_add_slow(&slow, one, v, neg));
+                failures += x87_state_get_exceptions(&fast) != x87_state_get_exceptions(&slow);
+            }
+        }
+    }
+    return failures;
+}
+
 static int check_exp_limits(void)
 {
     int failures = 0;
@@ -152,6 +174,7 @@ int main(void)
     failures += (x87_multiply_float(1.5f, -4.0f) != -6.0f);
     failures += !isnan(x87_multiply_float(0.0f, INFINITY));
     failures += !eq80(x87_state_exp(&st, zero), one);
+    failures += check_add_alignment();
     failures += check_exp_limits();
 #if defined(_MSC_VER) && defined(_M_IX86)
     failures += check_extended_return();
