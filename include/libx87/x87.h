@@ -71,9 +71,22 @@ typedef struct x87_state {
     bool native_transcendental;
 } x87_state_t;
 
+/* The inline paths must become straight-line code in the caller. As calls they
+ * pass values in memory: MSVC then reads 16 bytes at once right after sig and se
+ * were written one by one, and the processor waits for both writes. For the same
+ * reason the general functions get a value made from the fields: passing the
+ * operand itself would give it an address. */
+#if defined(_MSC_VER)
+#define X87_INLINE static __forceinline
+#elif defined(__GNUC__)
+#define X87_INLINE static inline __attribute__((always_inline))
+#else
+#define X87_INLINE static inline
+#endif
+
 /* ── Value construction, encoding & sign operations ─────────────────────── */
 
-static inline x87_float80_t x87_from_bits(uint16_t se, uint64_t sig)
+X87_INLINE x87_float80_t x87_from_bits(uint16_t se, uint64_t sig)
 {
     x87_float80_t r;
     r.sig = sig;
@@ -81,7 +94,7 @@ static inline x87_float80_t x87_from_bits(uint16_t se, uint64_t sig)
     return r;
 }
 
-static inline x87_float80_t x87_from_bytes(const uint8_t bytes[10])
+X87_INLINE x87_float80_t x87_from_bytes(const uint8_t bytes[10])
 {
     uint64_t sig = 0u;
     for (unsigned i = 0u; i < 8u; ++i) {
@@ -91,7 +104,7 @@ static inline x87_float80_t x87_from_bytes(const uint8_t bytes[10])
     return x87_from_bits(se, sig);
 }
 
-static inline void x87_to_bytes(x87_float80_t value, uint8_t bytes[10])
+X87_INLINE void x87_to_bytes(x87_float80_t value, uint8_t bytes[10])
 {
     for (unsigned i = 0u; i < 8u; ++i) {
         bytes[i] = (uint8_t)(value.sig >> (i * 8u));
@@ -100,19 +113,19 @@ static inline void x87_to_bytes(x87_float80_t value, uint8_t bytes[10])
     bytes[9] = (uint8_t)(value.se >> 8);
 }
 
-static inline x87_float80_t x87_abs(x87_float80_t a)
+X87_INLINE x87_float80_t x87_abs(x87_float80_t a)
 {
     a.se = (uint16_t)(a.se & 0x7fffu);
     return a;
 }
 
-static inline x87_float80_t x87_neg(x87_float80_t a)
+X87_INLINE x87_float80_t x87_neg(x87_float80_t a)
 {
     a.se = (uint16_t)(a.se ^ 0x8000u);
     return a;
 }
 
-static inline x87_ctx_t x87_ctx_make(x87_prec_t prec, x87_round_t round)
+X87_INLINE x87_ctx_t x87_ctx_make(x87_prec_t prec, x87_round_t round)
 {
     x87_ctx_t ctx;
     ctx.prec = (uint8_t)prec;
@@ -121,12 +134,12 @@ static inline x87_ctx_t x87_ctx_make(x87_prec_t prec, x87_round_t round)
     return ctx;
 }
 
-static inline x87_ctx_t x87_ctx_default(void)
+X87_INLINE x87_ctx_t x87_ctx_default(void)
 {
     return x87_ctx_make(X87_PREC_64, X87_ROUND_NEAREST);
 }
 
-static inline x87_ctx_t x87_ctx_from_cw(uint16_t cw)
+X87_INLINE x87_ctx_t x87_ctx_from_cw(uint16_t cw)
 {
     const unsigned pc = cw & 0x0300u;
     const x87_prec_t prec = (pc == 0x0000u) ? X87_PREC_24
@@ -160,7 +173,7 @@ x87_float80_t x87_add_slow(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b, unsi
 x87_float80_t x87_mul_slow(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b);
 x87_float80_t x87_div_slow(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b);
 x87_float80_t x87_sqrt_slow(x87_ctx_t ctx, x87_float80_t a);
-x87_rel_t x87_compare(x87_float80_t a, x87_float80_t b);
+x87_rel_t x87_compare_slow(x87_float80_t a, x87_float80_t b);
 x87_float80_t x87_round_int(x87_ctx_t ctx, x87_float80_t a);
 x87_float80_t x87_scale(x87_ctx_t ctx, x87_float80_t a, x87_float80_t exp_val);
 
@@ -187,76 +200,83 @@ x87_float80_t x87_exp(x87_ctx_t ctx, x87_float80_t a);
 
 /* ── Stateless inline fast-path entry points ────────────────────────────── */
 
-static inline x87_float80_t x87_from_f32(float v)
+X87_INLINE x87_float80_t x87_from_f32(float v)
 {
     x87_float80_t r;
     if (x87_fast_load_f32(v, &r)) return r;
     return x87_from_f32_slow(v);
 }
 
-static inline x87_float80_t x87_from_f64(double v)
+X87_INLINE x87_float80_t x87_from_f64(double v)
 {
     x87_float80_t r;
     if (x87_fast_load_f64(v, &r)) return r;
     return x87_from_f64_slow(v);
 }
 
-static inline float x87_to_f32(x87_ctx_t ctx, x87_float80_t a)
+X87_INLINE float x87_to_f32(x87_ctx_t ctx, x87_float80_t a)
 {
     float r;
     if (ctx.round == X87_ROUND_NEAREST && x87_fast_store_f32(a, &r, NULL)) return r;
-    return x87_to_f32_slow(ctx, a);
+    return x87_to_f32_slow(ctx, x87_from_bits(a.se, a.sig));
 }
 
-static inline double x87_to_f64(x87_ctx_t ctx, x87_float80_t a)
+X87_INLINE double x87_to_f64(x87_ctx_t ctx, x87_float80_t a)
 {
     double r;
     if (ctx.round == X87_ROUND_NEAREST && x87_fast_store_f64(a, &r, NULL)) return r;
-    return x87_to_f64_slow(ctx, a);
+    return x87_to_f64_slow(ctx, x87_from_bits(a.se, a.sig));
 }
 
-static inline x87_float80_t x87_add(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_rel_t x87_compare(x87_float80_t a, x87_float80_t b)
+{
+    x87_rel_t r;
+    if (x87_fast_compare(a, b, &r)) return r;
+    return x87_compare_slow(x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+}
+
+X87_INLINE x87_float80_t x87_add(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
     if (ctx.fast_64rn && x87_fast_add(a, b, 0u, &r, NULL)) return r;
-    return x87_add_slow(ctx, a, b, 0u);
+    return x87_add_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 0u);
 }
 
-static inline x87_float80_t x87_sub(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_float80_t x87_sub(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
     if (ctx.fast_64rn && x87_fast_add(a, b, 1u, &r, NULL)) return r;
-    return x87_add_slow(ctx, a, b, 1u);
+    return x87_add_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 1u);
 }
 
-static inline x87_float80_t x87_mul(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_float80_t x87_mul(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
     if (ctx.fast_64rn && x87_fast_mul(a, b, &r, NULL)) return r;
-    return x87_mul_slow(ctx, a, b);
+    return x87_mul_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
 }
 
-static inline x87_float80_t x87_div(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_float80_t x87_div(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
     if (ctx.fast_64rn && x87_fast_div(a, b, &r, NULL)) return r;
-    return x87_div_slow(ctx, a, b);
+    return x87_div_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
 }
 
-static inline x87_float80_t x87_sqrt(x87_ctx_t ctx, x87_float80_t a)
+X87_INLINE x87_float80_t x87_sqrt(x87_ctx_t ctx, x87_float80_t a)
 {
     x87_float80_t r;
     if (ctx.fast_64rn && x87_fast_sqrt(a, &r, NULL)) return r;
-    return x87_sqrt_slow(ctx, a);
+    return x87_sqrt_slow(ctx, x87_from_bits(a.se, a.sig));
 }
 
 /* Round-trip through memory (FSTP m32/m64 + FLD). */
-static inline x87_float80_t x87_round_f32(x87_ctx_t ctx, x87_float80_t a)
+X87_INLINE x87_float80_t x87_round_f32(x87_ctx_t ctx, x87_float80_t a)
 {
     return x87_from_f32(x87_to_f32(ctx, a));
 }
 
-static inline x87_float80_t x87_round_f64(x87_ctx_t ctx, x87_float80_t a)
+X87_INLINE x87_float80_t x87_round_f64(x87_ctx_t ctx, x87_float80_t a)
 {
     return x87_from_f64(x87_to_f64(ctx, a));
 }
@@ -306,7 +326,7 @@ x87_float80_t x87_state_f2xm1(x87_state_t *st, x87_float80_t a);
 x87_float80_t x87_state_fyl2x(x87_state_t *st, x87_float80_t x, x87_float80_t y);
 x87_float80_t x87_state_exp(x87_state_t *st, x87_float80_t a);
 
-static inline bool x87_state_use_native(const x87_state_t *st)
+X87_INLINE bool x87_state_use_native(const x87_state_t *st)
 {
 #if defined(_M_IX86) || defined(__i386__)
     return st->ctx.fast_64rn && x87_native_control_matches();
@@ -316,7 +336,7 @@ static inline bool x87_state_use_native(const x87_state_t *st)
 #endif
 }
 
-static inline x87_float80_t x87_state_load_f32(x87_state_t *st, float v)
+X87_INLINE x87_float80_t x87_state_load_f32(x87_state_t *st, float v)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_load_f32(v);
@@ -326,7 +346,7 @@ static inline x87_float80_t x87_state_load_f32(x87_state_t *st, float v)
     return x87_state_load_f32_slow(st, v);
 }
 
-static inline x87_float80_t x87_state_load_f64(x87_state_t *st, double v)
+X87_INLINE x87_float80_t x87_state_load_f64(x87_state_t *st, double v)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_load_f64(v);
@@ -336,58 +356,58 @@ static inline x87_float80_t x87_state_load_f64(x87_state_t *st, double v)
     return x87_state_load_f64_slow(st, v);
 }
 
-static inline float x87_state_store_f32(x87_state_t *st, x87_float80_t a)
+X87_INLINE float x87_state_store_f32(x87_state_t *st, x87_float80_t a)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_store_f32(a);
 #endif
     float r;
     if (st->ctx.fast_64rn && x87_fast_store_f32(a, &r, &st->fast_inexact)) return r;
-    return x87_state_store_f32_slow(st, a);
+    return x87_state_store_f32_slow(st, x87_from_bits(a.se, a.sig));
 }
 
-static inline double x87_state_store_f64(x87_state_t *st, x87_float80_t a)
+X87_INLINE double x87_state_store_f64(x87_state_t *st, x87_float80_t a)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_store_f64(a);
 #endif
     double r;
     if (st->ctx.fast_64rn && x87_fast_store_f64(a, &r, &st->fast_inexact)) return r;
-    return x87_state_store_f64_slow(st, a);
+    return x87_state_store_f64_slow(st, x87_from_bits(a.se, a.sig));
 }
 
-static inline x87_float80_t x87_state_add(x87_state_t *st, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_float80_t x87_state_add(x87_state_t *st, x87_float80_t a, x87_float80_t b)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_add(a, b);
 #endif
     x87_float80_t r;
     if (st->ctx.fast_64rn && x87_fast_add(a, b, 0u, &r, &st->fast_inexact)) return r;
-    return x87_state_add_slow(st, a, b, 0u);
+    return x87_state_add_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 0u);
 }
 
-static inline x87_float80_t x87_state_sub(x87_state_t *st, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_float80_t x87_state_sub(x87_state_t *st, x87_float80_t a, x87_float80_t b)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_sub(a, b);
 #endif
     x87_float80_t r;
     if (st->ctx.fast_64rn && x87_fast_add(a, b, 1u, &r, &st->fast_inexact)) return r;
-    return x87_state_add_slow(st, a, b, 1u);
+    return x87_state_add_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 1u);
 }
 
-static inline x87_float80_t x87_state_mul(x87_state_t *st, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_float80_t x87_state_mul(x87_state_t *st, x87_float80_t a, x87_float80_t b)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_mul(a, b);
 #endif
     x87_float80_t r;
     if (st->ctx.fast_64rn && x87_fast_mul(a, b, &r, &st->fast_inexact)) return r;
-    return x87_state_mul_slow(st, a, b);
+    return x87_state_mul_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
 }
 
 /* Keep the exact product of two binary32 inputs in an extended register. */
-static inline x87_float80_t x87_state_mul_f32(x87_state_t *st, float a, float b)
+X87_INLINE x87_float80_t x87_state_mul_f32(x87_state_t *st, float a, float b)
 {
     x87_float80_t x, y;
     if (!st->native_arithmetic && st->ctx.fast_64rn &&
@@ -405,24 +425,24 @@ static inline x87_float80_t x87_state_mul_f32(x87_state_t *st, float a, float b)
     return x87_state_mul(st, x, y);
 }
 
-static inline x87_float80_t x87_state_div(x87_state_t *st, x87_float80_t a, x87_float80_t b)
+X87_INLINE x87_float80_t x87_state_div(x87_state_t *st, x87_float80_t a, x87_float80_t b)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_div(a, b);
 #endif
     x87_float80_t r;
     if (st->ctx.fast_64rn && x87_fast_div(a, b, &r, &st->fast_inexact)) return r;
-    return x87_state_div_slow(st, a, b);
+    return x87_state_div_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
 }
 
-static inline x87_float80_t x87_state_sqrt(x87_state_t *st, x87_float80_t a)
+X87_INLINE x87_float80_t x87_state_sqrt(x87_state_t *st, x87_float80_t a)
 {
 #if defined(_M_IX86) || defined(__i386__)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_sqrt(a);
 #endif
     x87_float80_t r;
     if (st->ctx.fast_64rn && x87_fast_sqrt(a, &r, &st->fast_inexact)) return r;
-    return x87_state_sqrt_slow(st, a);
+    return x87_state_sqrt_slow(st, x87_from_bits(a.se, a.sig));
 }
 
 /* ── Single-rounding binary32 scalar operations ─────────────────────────── */
