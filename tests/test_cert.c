@@ -415,6 +415,26 @@ static int check_stores_at_powers(void)
     return decided < 2 * trials / 100 * 99;
 }
 
+/* A store near a rounding midpoint is decided when the bound ends before it, and only then. */
+static int check_stores_at_midpoints(void)
+{
+    for (int trial = 0; trial < 40000; ++trial) {
+        const float f = (float)ldexp(1.0 + rng_unit(), (int)(rng_u64() % 41u) - 20);
+        const float next = nextafterf(f, (trial & 1) ? 0.0f : INFINITY);
+        const double middle = 0.5 * ((double)f + (double)next);
+        const double sign = (trial & 2) ? -1.0 : 1.0;
+        const double dist = fabs((double)next - (double)f) * ldexp(0.5 + 0.4 * rng_unit(), -1 - (int)(rng_u64() % 8u));
+        const double val = sign * (middle + (f < next ? -dist : dist));
+        float out;
+        if (!x87_cert_to_float(val, dist * 0.999, &out) || out != (float)sign * f ||
+            x87_cert_to_float(val, dist * 1.001, &out)) {
+            fprintf(stderr, "FAIL cert store near a midpoint: %a, %a away\n", val, dist);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -424,6 +444,7 @@ int main(void)
     failures += check_exact_results();
     failures += check_unrounded_operations();
     failures += check_stores_at_powers();
+    failures += check_stores_at_midpoints();
     if (failures != 0) {
         fprintf(stderr, "test_cert: %d failure(s)\n", failures);
         return 1;
