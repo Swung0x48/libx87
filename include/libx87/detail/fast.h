@@ -134,6 +134,17 @@ X87_INLINE x87_fast_u128_t x87_fast_shr_jam(x87_fast_u128_t v, int count)
     return x87_fast_u128_make(0u, (uint64_t)((v.hi | v.lo) != 0u));
 }
 
+/* condition ? yes : no without a jump, for conditions that are close to random.
+ * MSVC makes jumps of most selections; GCC and Clang do better with one. */
+X87_INLINE uint64_t x87_fast_select(bool condition, uint64_t yes, uint64_t no)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return no ^ ((yes ^ no) & (0u - (uint64_t)condition));
+#else
+    return condition ? yes : no;
+#endif
+}
+
 X87_INLINE bool x87_fast_is_normal(x87_float80_t v)
 {
     return (unsigned)((v.se & 0x7fffu) - 1u) < 0x7ffeu && (v.sig >> 63) != 0u;
@@ -262,8 +273,8 @@ X87_INLINE bool x87_fast_normalize(unsigned sign, int exp, uint64_t hi, uint64_t
                                       x87_float80_t *out, bool *inexact_out)
 {
     const unsigned carry = (unsigned)(hi >> 63);
-    const uint64_t sig = carry ? hi : (hi << 1) | (lo >> 63);
-    const uint64_t rest = carry ? lo : lo << 1;
+    const uint64_t sig = x87_fast_select(carry != 0u, hi, (hi << 1) | (lo >> 63));
+    const uint64_t rest = x87_fast_select(carry != 0u, lo, lo << 1);
     return x87_fast_round_pack(sign, exp + (int)carry, sig, rest, out, inexact_out);
 }
 
@@ -294,11 +305,11 @@ X87_INLINE bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b,
     const uint64_t a_sig = a.sig;
     const uint64_t b_sig = b.sig;
     const bool swap = (a_exp < b_exp) | ((a_exp == b_exp) & (a_sig < b_sig));
-    const uint64_t big_sig = swap ? b_sig : a_sig;
-    const uint64_t lesser_sig = swap ? a_sig : b_sig;
-    const int big_exp = swap ? b_exp : a_exp;
-    const int lesser_exp = swap ? a_exp : b_exp;
-    const unsigned sign = (swap ? b_se : a_se) >> 15;
+    const uint64_t big_sig = x87_fast_select(swap, b_sig, a_sig);
+    const uint64_t lesser_sig = x87_fast_select(swap, a_sig, b_sig);
+    const int big_exp = (int)x87_fast_select(swap, (uint64_t)b_exp, (uint64_t)a_exp);
+    const int lesser_exp = (int)x87_fast_select(swap, (uint64_t)a_exp, (uint64_t)b_exp);
+    const unsigned sign = (unsigned)x87_fast_select(swap, b_se, a_se) >> 15;
     const int gap = big_exp - lesser_exp;
 
     /* Even below a power of two, a gap above 65 is less than half an ulp. */
@@ -317,12 +328,11 @@ X87_INLINE bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b,
     }
     if (((a_se ^ b_se) & 0x8000u) == 0u) {
         const uint64_t sum = big_sig + aligned.hi;
-        if (sum >= big_sig)
-            return x87_fast_round_pack(sign, big_exp, sum, aligned.lo, out, inexact_out);
-        const uint64_t sig = (UINT64_C(1) << 63) | (sum >> 1);
+        const bool carry = sum < big_sig;
+        const uint64_t sig = x87_fast_select(carry, (UINT64_C(1) << 63) | (sum >> 1), sum);
         /* The shifted-out bit is the midpoint and any lower bit breaks the tie. */
-        const uint64_t rest = (sum << 63) | (uint64_t)(aligned.lo != 0u);
-        return x87_fast_round_pack(sign, big_exp + 1, sig, rest, out, inexact_out);
+        const uint64_t rest = x87_fast_select(carry, (sum << 63) | (uint64_t)(aligned.lo != 0u), aligned.lo);
+        return x87_fast_round_pack(sign, big_exp + (int)carry, sig, rest, out, inexact_out);
     }
 
     uint64_t lo = 0u - aligned.lo;
@@ -336,8 +346,13 @@ X87_INLINE bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b,
     if (shift >= 64) {
         hi = lo << (shift - 64);
         lo = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+    } else { /* no jump for shift == 0 */
+        hi = (hi << shift) | ((lo >> 1) >> (63 - shift));
+#else
     } else if (shift > 0) {
         hi = (hi << shift) | (lo >> (64 - shift));
+#endif
         lo <<= shift;
     }
     return x87_fast_round_pack(sign, big_exp - shift, hi, lo, out, inexact_out);
@@ -386,22 +401,14 @@ X87_INLINE bool x87_fast_div(x87_float80_t a, x87_float80_t b,
         out->se = (uint16_t)(sign << 15);
         return true;
     }
-    int exp = (int)(a.se & 0x7fffu) - (int)(b.se & 0x7fffu) + 0x3fff;
-    uint64_t hi, lo;
-    if (a.sig >= b.sig) {
-        hi = a.sig >> 1;
-        lo = a.sig << 63;
-    } else {
-        hi = a.sig;
-        lo = 0u;
-        --exp;
-    }
+    const bool halve = a.sig >= b.sig; /* so that the quotient stays below 2^64 */
+    const int exp = (int)(a.se & 0x7fffu) - (int)(b.se & 0x7fffu) + 0x3ffe + (int)halve;
+    const uint64_t hi = a.sig >> (unsigned)halve;
+    const uint64_t lo = x87_fast_select(halve, a.sig << 63, 0u);
     uint64_t rem;
     const uint64_t q = x87_fast_div128(hi, lo, b.sig, &rem);
-    const uint64_t half = UINT64_C(1) << 63;
-    const uint64_t rest = (rem == 0u) ? 0u
-                        : (rem > b.sig - rem) ? (half | 1u)
-                        : (rem == b.sig - rem) ? half : 1u;
+    /* No quotient of two 64-bit numbers is a tie: it would need 65 bits. */
+    const uint64_t rest = x87_fast_select(rem > b.sig - rem, (UINT64_C(1) << 63) | 1u, (uint64_t)(rem != 0u));
     return x87_fast_round_pack(sign, exp, q, rest, out, inexact_out);
 }
 
