@@ -23,7 +23,7 @@ typedef struct x87_fast_u128 {
     uint64_t lo;
 } x87_fast_u128_t;
 
-static inline x87_fast_u128_t x87_fast_u128_make(uint64_t hi, uint64_t lo)
+X87_INLINE x87_fast_u128_t x87_fast_u128_make(uint64_t hi, uint64_t lo)
 {
     x87_fast_u128_t r;
     r.hi = hi;
@@ -31,7 +31,7 @@ static inline x87_fast_u128_t x87_fast_u128_make(uint64_t hi, uint64_t lo)
     return r;
 }
 
-static inline x87_fast_u128_t x87_fast_mul64(uint64_t a, uint64_t b)
+X87_INLINE x87_fast_u128_t x87_fast_mul64(uint64_t a, uint64_t b)
 {
 #if defined(_MSC_VER) && defined(_M_X64)
     x87_fast_u128_t r;
@@ -51,7 +51,7 @@ static inline x87_fast_u128_t x87_fast_mul64(uint64_t a, uint64_t b)
 #endif
 }
 
-static inline int x87_fast_clz64(uint64_t v) /* v != 0 */
+X87_INLINE int x87_fast_clz64(uint64_t v) /* v != 0 */
 {
 #if defined(_MSC_VER) && defined(_M_X64)
     unsigned long idx;
@@ -76,7 +76,7 @@ static inline int x87_fast_clz64(uint64_t v) /* v != 0 */
 
 /* (hi:lo) / divisor where (divisor >> 63) == 1 and hi < divisor.
  * Exact 64-bit quotient and remainder under all host FP rounding modes. */
-static inline uint64_t x87_fast_div128(uint64_t hi, uint64_t lo, uint64_t divisor,
+X87_INLINE uint64_t x87_fast_div128(uint64_t hi, uint64_t lo, uint64_t divisor,
                                        uint64_t *rem_out)
 {
 #if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64) && _MSC_VER >= 1920
@@ -113,7 +113,7 @@ static inline uint64_t x87_fast_div128(uint64_t hi, uint64_t lo, uint64_t diviso
 #endif
 }
 
-static inline x87_fast_u128_t x87_fast_shr_jam(x87_fast_u128_t v, int count)
+X87_INLINE x87_fast_u128_t x87_fast_shr_jam(x87_fast_u128_t v, int count)
 {
     if (count == 0) return v;
     if (count < 64) {
@@ -134,22 +134,22 @@ static inline x87_fast_u128_t x87_fast_shr_jam(x87_fast_u128_t v, int count)
     return x87_fast_u128_make(0u, (uint64_t)((v.hi | v.lo) != 0u));
 }
 
-static inline bool x87_fast_is_normal(x87_float80_t v)
+X87_INLINE bool x87_fast_is_normal(x87_float80_t v)
 {
     return (unsigned)((v.se & 0x7fffu) - 1u) < 0x7ffeu && (v.sig >> 63) != 0u;
 }
 
-static inline bool x87_fast_is_zero(x87_float80_t v)
+X87_INLINE bool x87_fast_is_zero(x87_float80_t v)
 {
     return (v.se & 0x7fffu) == 0u && v.sig == 0u;
 }
 
-static inline bool x87_fast_is_simple(x87_float80_t v)
+X87_INLINE bool x87_fast_is_simple(x87_float80_t v)
 {
     return x87_fast_is_normal(v) || x87_fast_is_zero(v);
 }
 
-static inline bool x87_fast_round_pack(unsigned sign, int exp, uint64_t sig, uint64_t rest,
+X87_INLINE bool x87_fast_round_pack(unsigned sign, int exp, uint64_t sig, uint64_t rest,
                                        x87_float80_t *out, bool *inexact_out)
 {
     if (exp <= 0) return false;
@@ -166,7 +166,7 @@ static inline bool x87_fast_round_pack(unsigned sign, int exp, uint64_t sig, uin
     return true;
 }
 
-static inline bool x87_fast_load_f32(float v, x87_float80_t *out)
+X87_INLINE bool x87_fast_load_f32(float v, x87_float80_t *out)
 {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
@@ -182,7 +182,7 @@ static inline bool x87_fast_load_f32(float v, x87_float80_t *out)
     return true;
 }
 
-static inline bool x87_fast_load_f64(double v, x87_float80_t *out)
+X87_INLINE bool x87_fast_load_f64(double v, x87_float80_t *out)
 {
     uint64_t bits;
     memcpy(&bits, &v, sizeof(bits));
@@ -198,7 +198,7 @@ static inline bool x87_fast_load_f64(double v, x87_float80_t *out)
     return true;
 }
 
-static inline bool x87_fast_narrow(x87_float80_t v, int bits, int bias, int maximum,
+X87_INLINE bool x87_fast_narrow(x87_float80_t v, int bits, int bias, int maximum,
                                    uint64_t *mantissa_out, int *exp_out, bool *inexact_out)
 {
     if (!x87_fast_is_normal(v)) return false;
@@ -219,7 +219,7 @@ static inline bool x87_fast_narrow(x87_float80_t v, int bits, int bias, int maxi
     return true;
 }
 
-static inline bool x87_fast_store_f32(x87_float80_t v, float *out, bool *inexact_out)
+X87_INLINE bool x87_fast_store_f32(x87_float80_t v, float *out, bool *inexact_out)
 {
     if (x87_fast_is_zero(v)) {
         const uint32_t bits = (uint32_t)(v.se >> 15) << 31;
@@ -238,7 +238,7 @@ static inline bool x87_fast_store_f32(x87_float80_t v, float *out, bool *inexact
     return true;
 }
 
-static inline bool x87_fast_store_f64(x87_float80_t v, double *out, bool *inexact_out)
+X87_INLINE bool x87_fast_store_f64(x87_float80_t v, double *out, bool *inexact_out)
 {
     if (x87_fast_is_zero(v)) {
         const uint64_t bits = (uint64_t)(v.se >> 15) << 63;
@@ -258,7 +258,7 @@ static inline bool x87_fast_store_f64(x87_float80_t v, double *out, bool *inexac
 }
 
 /* The leading bit of a product is in position 126 or 127. */
-static inline bool x87_fast_normalize(unsigned sign, int exp, uint64_t hi, uint64_t lo,
+X87_INLINE bool x87_fast_normalize(unsigned sign, int exp, uint64_t hi, uint64_t lo,
                                       x87_float80_t *out, bool *inexact_out)
 {
     const unsigned carry = (unsigned)(hi >> 63);
@@ -267,7 +267,7 @@ static inline bool x87_fast_normalize(unsigned sign, int exp, uint64_t hi, uint6
     return x87_fast_round_pack(sign, exp + (int)carry, sig, rest, out, inexact_out);
 }
 
-static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b,
+X87_INLINE bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b,
                                 x87_float80_t *out, bool *inexact_out)
 {
     const uint16_t a_se = a.se;
@@ -279,7 +279,8 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
                 out->sig = 0u;
                 out->se = (uint16_t)(a_se & b_se & 0x8000u);
             } else {
-                *out = a;
+                out->sig = a.sig;
+                out->se = a_se;
             }
         } else {
             out->sig = b.sig;
@@ -342,7 +343,7 @@ static inline bool x87_fast_add(x87_float80_t a, x87_float80_t b, unsigned neg_b
     return x87_fast_round_pack(sign, big_exp - shift, hi, lo, out, inexact_out);
 }
 
-static inline bool x87_fast_mul(x87_float80_t a, x87_float80_t b,
+X87_INLINE bool x87_fast_mul(x87_float80_t a, x87_float80_t b,
                                 x87_float80_t *out, bool *inexact_out)
 {
     const unsigned sign = (unsigned)((a.se ^ b.se) >> 15);
@@ -357,7 +358,24 @@ static inline bool x87_fast_mul(x87_float80_t a, x87_float80_t b,
     return x87_fast_normalize(sign, exp, p.hi, p.lo, out, inexact_out);
 }
 
-static inline bool x87_fast_div(x87_float80_t a, x87_float80_t b,
+/* The order of two normal or zero values. */
+X87_INLINE bool x87_fast_compare(x87_float80_t a, x87_float80_t b, x87_rel_t *out)
+{
+    if (!x87_fast_is_simple(a) || !x87_fast_is_simple(b)) return false;
+    const unsigned a_exp = a.se & 0x7fffu, b_exp = b.se & 0x7fffu;
+    const bool negative = (a.se >> 15) != 0u;
+    if (((a.se ^ b.se) & 0x8000u) != 0u && (a.sig | b.sig) != 0u) {
+        *out = negative ? X87_LESS : X87_GREATER;
+    } else if (a_exp == b_exp && a.sig == b.sig) {
+        *out = X87_EQUAL;
+    } else {
+        const bool bigger = a_exp > b_exp || (a_exp == b_exp && a.sig > b.sig);
+        *out = (bigger != negative) ? X87_GREATER : X87_LESS;
+    }
+    return true;
+}
+
+X87_INLINE bool x87_fast_div(x87_float80_t a, x87_float80_t b,
                                 x87_float80_t *out, bool *inexact_out)
 {
     const unsigned sign = (unsigned)((a.se ^ b.se) >> 15);
@@ -389,7 +407,7 @@ static inline bool x87_fast_div(x87_float80_t a, x87_float80_t b,
 
 /* Floor sqrt(N) and rounding bits, for 2^126 <= N < 2^128. Keep the
  * estimate integer-only so even inexact roots leave the host fenv alone. */
-static inline uint64_t x87_fast_sqrt_parts(uint64_t sig, unsigned odd, uint64_t *rest)
+X87_INLINE uint64_t x87_fast_sqrt_parts(uint64_t sig, unsigned odd, uint64_t *rest)
 {
     const uint64_t hi = odd ? sig : (sig >> 1);
     const uint64_t lo = odd ? 0u : (sig << 63);
@@ -440,7 +458,7 @@ static inline uint64_t x87_fast_sqrt_parts(uint64_t sig, unsigned odd, uint64_t 
     return q;
 }
 
-static inline bool x87_fast_sqrt(x87_float80_t a, x87_float80_t *out, bool *inexact_out)
+X87_INLINE bool x87_fast_sqrt(x87_float80_t a, x87_float80_t *out, bool *inexact_out)
 {
     if ((a.se & 0x8000u) != 0u || !x87_fast_is_normal(a)) return false;
     const int e = (int)a.se - 0x3fff;
