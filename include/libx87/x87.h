@@ -74,8 +74,9 @@ typedef struct x87_state {
 /* The inline paths must become straight-line code in the caller. As calls they
  * pass values in memory: MSVC then reads 16 bytes at once right after sig and se
  * were written one by one, and the processor waits for both writes. For the same
- * reason the general functions get a value made from the fields: passing the
- * operand itself would give it an address. */
+ * reason values go to and come from the general functions field by field: passing
+ * the operand itself would give it an address, and returning either result as a
+ * whole makes MSVC 2022 merge the two in a 16-byte copy. */
 #if defined(_MSC_VER)
 #define X87_INLINE static __forceinline
 #elif defined(__GNUC__)
@@ -203,15 +204,17 @@ x87_float80_t x87_exp(x87_ctx_t ctx, x87_float80_t a);
 X87_INLINE x87_float80_t x87_from_f32(float v)
 {
     x87_float80_t r;
-    if (x87_fast_load_f32(v, &r)) return r;
-    return x87_from_f32_slow(v);
+    if (x87_fast_load_f32(v, &r)) return x87_from_bits(r.se, r.sig);
+    r = x87_from_f32_slow(v);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_from_f64(double v)
 {
     x87_float80_t r;
-    if (x87_fast_load_f64(v, &r)) return r;
-    return x87_from_f64_slow(v);
+    if (x87_fast_load_f64(v, &r)) return x87_from_bits(r.se, r.sig);
+    r = x87_from_f64_slow(v);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE float x87_to_f32(x87_ctx_t ctx, x87_float80_t a)
@@ -238,36 +241,41 @@ X87_INLINE x87_rel_t x87_compare(x87_float80_t a, x87_float80_t b)
 X87_INLINE x87_float80_t x87_add(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
-    if (ctx.fast_64rn && x87_fast_add(a, b, 0u, &r, NULL)) return r;
-    return x87_add_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 0u);
+    if (ctx.fast_64rn && x87_fast_add(a, b, 0u, &r, NULL)) return x87_from_bits(r.se, r.sig);
+    r = x87_add_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 0u);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_sub(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
-    if (ctx.fast_64rn && x87_fast_add(a, b, 1u, &r, NULL)) return r;
-    return x87_add_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 1u);
+    if (ctx.fast_64rn && x87_fast_add(a, b, 1u, &r, NULL)) return x87_from_bits(r.se, r.sig);
+    r = x87_add_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 1u);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_mul(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
-    if (ctx.fast_64rn && x87_fast_mul(a, b, &r, NULL)) return r;
-    return x87_mul_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    if (ctx.fast_64rn && x87_fast_mul(a, b, &r, NULL)) return x87_from_bits(r.se, r.sig);
+    r = x87_mul_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_div(x87_ctx_t ctx, x87_float80_t a, x87_float80_t b)
 {
     x87_float80_t r;
-    if (ctx.fast_64rn && x87_fast_div(a, b, &r, NULL)) return r;
-    return x87_div_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    if (ctx.fast_64rn && x87_fast_div(a, b, &r, NULL)) return x87_from_bits(r.se, r.sig);
+    r = x87_div_slow(ctx, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_sqrt(x87_ctx_t ctx, x87_float80_t a)
 {
     x87_float80_t r;
-    if (ctx.fast_64rn && x87_fast_sqrt(a, &r, NULL)) return r;
-    return x87_sqrt_slow(ctx, x87_from_bits(a.se, a.sig));
+    if (ctx.fast_64rn && x87_fast_sqrt(a, &r, NULL)) return x87_from_bits(r.se, r.sig);
+    r = x87_sqrt_slow(ctx, x87_from_bits(a.se, a.sig));
+    return x87_from_bits(r.se, r.sig);
 }
 
 /* Round-trip through memory (FSTP m32/m64 + FLD). */
@@ -342,8 +350,9 @@ X87_INLINE x87_float80_t x87_state_load_f32(x87_state_t *st, float v)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_load_f32(v);
 #endif
     x87_float80_t r;
-    if (st->ctx.fast_64rn && x87_fast_load_f32(v, &r)) return r;
-    return x87_state_load_f32_slow(st, v);
+    if (st->ctx.fast_64rn && x87_fast_load_f32(v, &r)) return x87_from_bits(r.se, r.sig);
+    r = x87_state_load_f32_slow(st, v);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_state_load_f64(x87_state_t *st, double v)
@@ -352,8 +361,9 @@ X87_INLINE x87_float80_t x87_state_load_f64(x87_state_t *st, double v)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_load_f64(v);
 #endif
     x87_float80_t r;
-    if (st->ctx.fast_64rn && x87_fast_load_f64(v, &r)) return r;
-    return x87_state_load_f64_slow(st, v);
+    if (st->ctx.fast_64rn && x87_fast_load_f64(v, &r)) return x87_from_bits(r.se, r.sig);
+    r = x87_state_load_f64_slow(st, v);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE float x87_state_store_f32(x87_state_t *st, x87_float80_t a)
@@ -382,8 +392,9 @@ X87_INLINE x87_float80_t x87_state_add(x87_state_t *st, x87_float80_t a, x87_flo
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_add(a, b);
 #endif
     x87_float80_t r;
-    if (st->ctx.fast_64rn && x87_fast_add(a, b, 0u, &r, &st->fast_inexact)) return r;
-    return x87_state_add_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 0u);
+    if (st->ctx.fast_64rn && x87_fast_add(a, b, 0u, &r, &st->fast_inexact)) return x87_from_bits(r.se, r.sig);
+    r = x87_state_add_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 0u);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_state_sub(x87_state_t *st, x87_float80_t a, x87_float80_t b)
@@ -392,8 +403,9 @@ X87_INLINE x87_float80_t x87_state_sub(x87_state_t *st, x87_float80_t a, x87_flo
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_sub(a, b);
 #endif
     x87_float80_t r;
-    if (st->ctx.fast_64rn && x87_fast_add(a, b, 1u, &r, &st->fast_inexact)) return r;
-    return x87_state_add_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 1u);
+    if (st->ctx.fast_64rn && x87_fast_add(a, b, 1u, &r, &st->fast_inexact)) return x87_from_bits(r.se, r.sig);
+    r = x87_state_add_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig), 1u);
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_state_mul(x87_state_t *st, x87_float80_t a, x87_float80_t b)
@@ -402,8 +414,9 @@ X87_INLINE x87_float80_t x87_state_mul(x87_state_t *st, x87_float80_t a, x87_flo
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_mul(a, b);
 #endif
     x87_float80_t r;
-    if (st->ctx.fast_64rn && x87_fast_mul(a, b, &r, &st->fast_inexact)) return r;
-    return x87_state_mul_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    if (st->ctx.fast_64rn && x87_fast_mul(a, b, &r, &st->fast_inexact)) return x87_from_bits(r.se, r.sig);
+    r = x87_state_mul_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    return x87_from_bits(r.se, r.sig);
 }
 
 /* Keep the exact product of two binary32 inputs in an extended register. */
@@ -431,8 +444,9 @@ X87_INLINE x87_float80_t x87_state_div(x87_state_t *st, x87_float80_t a, x87_flo
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_div(a, b);
 #endif
     x87_float80_t r;
-    if (st->ctx.fast_64rn && x87_fast_div(a, b, &r, &st->fast_inexact)) return r;
-    return x87_state_div_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    if (st->ctx.fast_64rn && x87_fast_div(a, b, &r, &st->fast_inexact)) return x87_from_bits(r.se, r.sig);
+    r = x87_state_div_slow(st, x87_from_bits(a.se, a.sig), x87_from_bits(b.se, b.sig));
+    return x87_from_bits(r.se, r.sig);
 }
 
 X87_INLINE x87_float80_t x87_state_sqrt(x87_state_t *st, x87_float80_t a)
@@ -441,8 +455,9 @@ X87_INLINE x87_float80_t x87_state_sqrt(x87_state_t *st, x87_float80_t a)
     if (st->native_arithmetic && x87_state_use_native(st)) return x87_native_sqrt(a);
 #endif
     x87_float80_t r;
-    if (st->ctx.fast_64rn && x87_fast_sqrt(a, &r, &st->fast_inexact)) return r;
-    return x87_state_sqrt_slow(st, x87_from_bits(a.se, a.sig));
+    if (st->ctx.fast_64rn && x87_fast_sqrt(a, &r, &st->fast_inexact)) return x87_from_bits(r.se, r.sig);
+    r = x87_state_sqrt_slow(st, x87_from_bits(a.se, a.sig));
+    return x87_from_bits(r.se, r.sig);
 }
 
 /* ── Single-rounding binary32 scalar operations ─────────────────────────── */
