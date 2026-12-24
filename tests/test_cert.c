@@ -357,6 +357,38 @@ static int check_exact_results(void)
     return cancelled != trials || short_sums < (2 * (trials - trials / 3)) / 100 * 99;
 }
 
+/* Quotients, roots and products of short numbers fit 64 bits: no error, and the
+ * engine's value. */
+static int check_unrounded_operations(void)
+{
+    const x87_ctx_t ctx = x87_ctx_default();
+    for (int trial = 0; trial < 20000; ++trial) {
+        const double a = rng_short(20), b = rng_short(20), c = rng_short(10);
+        const double ab = a * b, root = fabs(a);
+        const x87_float80_t xq = x87_div(ctx, x87_load(ab), x87_load(b));
+        const x87_float80_t xr = x87_sqrt(ctx, x87_load(a * a));
+        const x87_float80_t xm = x87_mul(ctx, x87_mul(ctx, x87_load(a), x87_load(b)), x87_load(c));
+        const x87_cert_dd_t exact = x87_cert_dd_exact(ab);
+        const double power = ldexp(1.0, trial % 40 - 20);
+        x87_cert_dd_t v[6];
+        v[0] = x87_cert_dd_div_f64(exact, b);
+        if (!x87_cert_dd_div_scalar_by_dd(ab, x87_cert_dd_exact(b), &v[1])) return 1;
+        if (!x87_cert_dd_sqrt(x87_cert_dd_exact(a * a), &v[2])) return 1;
+        v[3] = x87_cert_dd_mul_by_f64(exact, c);
+        v[4] = x87_cert_dd_mul(exact, x87_cert_dd_exact(c));
+        v[5] = x87_cert_dd_recip_f64(power);
+        const x87_float80_t want[6] = {xq, xq, xr, xm, xm, x87_load(1.0 / power)};
+        for (int i = 0; i < 6; ++i) {
+            if (v[i].lo != 0.0 || v[i].err != 0.0 || !same_f64_bits(v[i].hi, x87_to_f64(ctx, want[i]))) {
+                fprintf(stderr, "FAIL cert unrounded operation %d\n", i);
+                return 1;
+            }
+        }
+        if (v[2].hi != root) return 1;
+    }
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -364,6 +396,7 @@ int main(void)
     failures += check_intermediate_bounds();
     failures += check_certified_ops();
     failures += check_exact_results();
+    failures += check_unrounded_operations();
     if (failures != 0) {
         fprintf(stderr, "test_cert: %d failure(s)\n", failures);
         return 1;
