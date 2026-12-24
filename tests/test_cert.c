@@ -389,6 +389,32 @@ static int check_unrounded_operations(void)
     return 0;
 }
 
+/* Stores of values around powers of two: half a unit above one is twice half a
+ * unit below it. */
+static int check_stores_at_powers(void)
+{
+    const x87_ctx_t ctx = x87_ctx_default();
+    int decided = 0;
+    const int trials = 40000;
+    for (int trial = 0; trial < trials; ++trial) {
+        const double power = ldexp((trial & 1) ? 1.0 : -1.0, (int)(rng_u64() % 41u) - 20);
+        const double part = rng_short(53) * rng_unit(); /* up to 16 units of the last place */
+        const double a = power * ldexp(part, (trial & 2) ? -24 : -53), b = 1.0 + ldexp(rng_unit(), -3);
+        const x87_float80_t x = x87_add(ctx, x87_load(power), x87_mul(ctx, x87_load(a), x87_load(b)));
+        const x87_cert_dd_t v = x87_cert_dd_add_f64(x87_cert_dd_mul_f64(a, b), power);
+        double d;
+        float f;
+        const bool ok_d = x87_cert_dd_to_double(v, &d), ok_f = x87_cert_dd_to_float(v, &f);
+        if ((ok_d && !same_f64_bits(d, x87_to_f64(ctx, x))) || (ok_f && !same_f32_bits(f, x87_to_f32(ctx, x)))) {
+            fprintf(stderr, "FAIL cert store at a power of two: %a %a %a\n", power, a, b);
+            return 1;
+        }
+        decided += ok_d + ok_f;
+    }
+    printf("stores at powers of two: %d of %d decided\n", decided, 2 * trials);
+    return decided < 2 * trials / 100 * 99;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -397,6 +423,7 @@ int main(void)
     failures += check_certified_ops();
     failures += check_exact_results();
     failures += check_unrounded_operations();
+    failures += check_stores_at_powers();
     if (failures != 0) {
         fprintf(stderr, "test_cert: %d failure(s)\n", failures);
         return 1;

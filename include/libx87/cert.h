@@ -197,6 +197,15 @@ X87_CERT_INLINE double x87_cert_half_ulp_f32(float f)
     return half_ulp;
 }
 
+/* Whether every value within `err` of |x| + off rounds to |x|, `half` being the
+ * distance from x to its nearest midpoint. Above a power of two the midpoint is
+ * twice as far. */
+X87_CERT_INLINE bool x87_cert_rounds_back(double off, double err, double half, bool is_pow2)
+{
+    const double above = is_pow2 ? 2.0 * half : half;
+    return off + err < above * X87_CERT_MIDPOINT_SAFETY && err - off < half * X87_CERT_MIDPOINT_SAFETY;
+}
+
 /* Certify that store_double(X_x87) == *out when |X_x87 - (hi + lo)| <= err. */
 X87_CERT_INLINE bool x87_cert_to_double(double hi, double lo, double err, double *out)
 {
@@ -220,7 +229,9 @@ X87_CERT_INLINE bool x87_cert_to_double(double hi, double lo, double err, double
         *out = r.hi;
         return true;
     }
-    if (dist < x87_cert_half_ulp_f64(r.hi) * X87_CERT_MIDPOINT_SAFETY) {
+    uint64_t bits;
+    memcpy(&bits, &r.hi, sizeof(bits));
+    if (x87_cert_rounds_back(r.hi < 0.0 ? -r.lo : r.lo, err, x87_cert_half_ulp_f64(r.hi), (bits << 12) == 0u)) {
         *out = r.hi;
         return true;
     }
@@ -254,7 +265,9 @@ X87_CERT_INLINE bool x87_cert_to_float(double val, double err, float *out)
         *out = f;
         return true;
     }
-    if (dist < x87_cert_half_ulp_f32(f) * X87_CERT_MIDPOINT_SAFETY) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    if (x87_cert_rounds_back(a - fabs((double)f), err, x87_cert_half_ulp_f32(f), (bits << 9) == 0u)) {
         *out = f;
         return true;
     }
