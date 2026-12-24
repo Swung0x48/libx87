@@ -308,12 +308,62 @@ static int check_certified_ops(void)
     return 0;
 }
 
+/* A number of `bits` significant bits (1 to 53), 2^-4 <= |x| < 2^4. */
+static double rng_short(int bits)
+{
+    const uint64_t r = rng_u64();
+    const uint64_t top = (r >> 11) | (UINT64_C(1) << 52);
+    const double m = (double)(top & ~((UINT64_C(1) << (53 - bits)) - 1u));
+    const double x = ldexp(m, (int)(r & 7u) - 56);
+    return (r & 8u) ? -x : x;
+}
+
+/* Results that fit 64 bits, exact ties of a store, and sums that cancel down to
+ * the product's rounding: decided, and equal to the engine's bit for bit. */
+static int check_exact_results(void)
+{
+    const x87_ctx_t ctx = x87_ctx_default();
+    int short_sums = 0, cancelled = 0;
+    const int trials = 40000;
+    for (int trial = 0; trial < trials; ++trial) {
+        /* Three kinds: products of floats, short numbers near ties, full doubles. */
+        const int kind = trial % 3;
+        const double a = rng_short(kind == 0 ? 24 : 53);
+        const double b = rng_short(kind == 0 ? 24 : kind == 1 ? 3 : 53);
+        const double c = rng_short(kind == 0 ? 24 : 53);
+        const x87_float80_t xp = x87_mul(ctx, x87_load(a), x87_load(b));
+        const x87_float80_t xs = x87_add(ctx, xp, x87_load(c));
+        const x87_float80_t xd = x87_sub(ctx, xp, x87_load(a * b));
+        const x87_cert_dd_t products[2] = {x87_cert_dd_mul_f64(a, b), x87_cert_dd_mul_f64_rounded(a, b)};
+        for (int way = 0; way < 2; ++way) {
+            const x87_cert_dd_t s = x87_cert_dd_add_f64(products[way], c);
+            const x87_cert_dd_t t = x87_cert_dd_add(x87_cert_dd_exact(c), products[way]);
+            const x87_cert_dd_t d = x87_cert_dd_sub_f64(products[way], a * b);
+            double got;
+            float gotf;
+            const bool decided = x87_cert_dd_to_double(s, &got);
+            if (decided && !same_f64_bits(got, x87_to_f64(ctx, xs))) return 1;
+            if (kind != 2) short_sums += decided;
+            if (x87_cert_dd_to_double(t, &got) && !same_f64_bits(got, x87_to_f64(ctx, xs))) return 1;
+            if (x87_cert_dd_to_float(s, &gotf) && !same_f32_bits(gotf, x87_to_f32(ctx, xs))) return 1;
+            const bool rest = x87_cert_dd_to_double(d, &got);
+            if (rest && !same_f64_bits(got, x87_to_f64(ctx, xd))) return 1;
+            if (way == 1) cancelled += rest;
+            if (x87_cert_dd_to_float(d, &gotf) && !same_f32_bits(gotf, x87_to_f32(ctx, xd))) return 1;
+        }
+    }
+    printf("exact results: %d of %d short sums, %d of %d cancelled sums decided\n",
+           short_sums, 2 * (trials - trials / 3), cancelled, trials);
+    return cancelled != trials || short_sums < (2 * (trials - trials / 3)) / 100 * 99;
+}
+
 int main(void)
 {
     int failures = 0;
     failures += check_rounding_guard();
     failures += check_intermediate_bounds();
     failures += check_certified_ops();
+    failures += check_exact_results();
     if (failures != 0) {
         fprintf(stderr, "test_cert: %d failure(s)\n", failures);
         return 1;

@@ -8,8 +8,8 @@
  *   do not combine with -frounding-math on LLVM). A result is accepted ONLY
  *   when the entire interval [value - bound, value + bound] lies strictly
  *   between adjacent binary64 (or binary32) rounding midpoints in the normal
- *   range, or when err == 0.0 and hi == 0.0 && lo == 0.0 (exact zero with
- *   IEEE-754 sign bit preserved). Any non-default rounding mode, extreme or
+ *   range, or when err == 0.0: hi + lo is then the x87 value itself, and the
+ *   store rounds it as the hardware does, ties and signed zeros included. Any non-default rounding mode, extreme or
  *   subnormal value, non-exact cancellation near zero, or midpoint boundary
  *   returns false so the caller falls back to the 80-bit software engine.
  *   Keep FE_TONEAREST for the entire calculation. A rejected DD intermediate
@@ -210,6 +210,11 @@ X87_CERT_INLINE bool x87_cert_to_double(double hi, double lo, double err, double
     if (!(a >= X87_CERT_F64_MIN && a <= X87_CERT_F64_MAX)) {
         return false;
     }
+    /* hi + lo is the x87 value: r.hi is its nearest double, ties to even. */
+    if (err == 0.0) {
+        *out = r.hi;
+        return true;
+    }
     const double dist = fabs(r.lo) + err;
     if (dist < X87_CERT_F64_FAST_HALF_ULP * a) {
         *out = r.hi;
@@ -240,6 +245,10 @@ X87_CERT_INLINE bool x87_cert_to_float(double val, double err, float *out)
         return false;
     }
     const float f = (float)val;
+    if (err == 0.0) {
+        *out = f;
+        return true;
+    }
     const double dist = fabs(val - (double)f) + err;
     if (dist < X87_CERT_F32_FAST_HALF_ULP * a) {
         *out = f;
@@ -286,22 +295,55 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_neg(x87_cert_dd_t a)
     return x87_cert_dd_make(-a.hi, -a.lo, a.err);
 }
 
+/* Bound on the x87 rounding of a value within `err` of hi + lo, where hi is the
+ * double nearest to hi + lo. Rounding to nearest moves a value no further than
+ * its distance to any 64-bit number. One is hi + grid: grid is lo rounded to a
+ * multiple of 2^-62 of hi's binade (2^-63 when lo takes the sum with hi / 1024
+ * below that binade). The bound is 0 when the value is hi + grid itself. */
+X87_CERT_INLINE double x87_cert_rounding(double hi, double lo, double err)
+{
+    const double step = hi * (1.0 / 1024.0);
+    const double grid = (lo + step) - step;
+    const double half = X87_CERT_U64_GUARD * fabs(hi);
+    const double near = fabs(lo - grid) + err;
+    return near < half ? near : half;
+}
+
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul_f64(double a, double b)
 {
     if (!x87_cert_input_safe(a) || !x87_cert_input_safe(b)) return x87_cert_dd_rejected();
     const x87_cert_pair_t p = x87_cert_two_prod(a, b);
-    return x87_cert_dd_make(p.hi, p.lo, X87_CERT_U64_GUARD * fabs(p.hi));
+    return x87_cert_dd_make(p.hi, p.lo, x87_cert_rounding(p.hi, p.lo, 0.0));
+}
+
+/* The x87 product itself (err == 0): the exact product rounded to its 64 bits.
+ * Slower than x87_cert_dd_mul_f64; for products that the next operation mostly
+ * cancels, where a bound decides nothing. */
+X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul_f64_rounded(double a, double b)
+{
+    if (!x87_cert_input_safe(a) || !x87_cert_input_safe(b)) return x87_cert_dd_rejected();
+    const x87_cert_pair_t p = x87_cert_two_prod(a, b);
+    uint64_t bits;
+    memcpy(&bits, &p.hi, sizeof(bits));
+    /* A power of two with a negative rest: the product is in the binade below. */
+    const bool below = (bits << 12) == 0u && ((p.hi > 0.0 && p.lo < 0.0) || (p.hi < 0.0 && p.lo > 0.0));
+    bits &= UINT64_C(0x7ff0000000000000);
+    /* 1.5 * 2^52 units, a unit being the last of the 64 bits. p.hi is an even
+     * number of units, so ties go to even as in the x87. */
+    double step;
+    memcpy(&step, &bits, sizeof(step));
+    step *= below ? 1.5 / 4096.0 : 1.5 / 2048.0;
+    return x87_cert_dd_make(p.hi, (p.lo + step) - step, 0.0);
 }
 
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_add(x87_cert_dd_t a, x87_cert_dd_t b)
 {
     const x87_cert_pair_t s = x87_cert_two_sum(a.hi, b.hi);
-    const double lo = (s.lo + a.lo) + b.lo;
-    const x87_cert_pair_t r = x87_cert_renorm(s.hi, lo);
-    const double err = (a.err + b.err) * (1.0 + X87_CERT_U64_GUARD)
-                     + X87_CERT_U64_GUARD * fabs(r.hi)
-                     + (2.0 * X87_CERT_U53_GUARD) * (fabs(s.lo) + fabs(a.lo) + fabs(b.lo));
-    return x87_cert_dd_make(r.hi, r.lo, err * (1.0 + 1.0e-12));
+    const x87_cert_pair_t t = x87_cert_two_sum(s.lo, a.lo);
+    const x87_cert_pair_t u = x87_cert_two_sum(t.hi, b.lo);
+    const x87_cert_pair_t r = x87_cert_renorm(s.hi, u.hi);
+    const double err = (a.err + b.err) + (fabs(t.lo) + fabs(u.lo));
+    return x87_cert_dd_make(r.hi, r.lo, (err + x87_cert_rounding(r.hi, r.lo, err)) * (1.0 + 1.0e-12));
 }
 
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_sub(x87_cert_dd_t a, x87_cert_dd_t b)
@@ -312,12 +354,10 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_sub(x87_cert_dd_t a, x87_cert_dd_t b)
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_add_f64(x87_cert_dd_t a, double b)
 {
     const x87_cert_pair_t s = x87_cert_two_sum(a.hi, b);
-    const double lo = s.lo + a.lo;
-    const x87_cert_pair_t r = x87_cert_renorm(s.hi, lo);
-    const double err = a.err * (1.0 + X87_CERT_U64_GUARD)
-                     + X87_CERT_U64_GUARD * fabs(r.hi)
-                     + X87_CERT_U53_GUARD * (fabs(s.lo) + fabs(a.lo));
-    return x87_cert_dd_make(r.hi, r.lo, err * (1.0 + 1.0e-12));
+    const x87_cert_pair_t t = x87_cert_two_sum(s.lo, a.lo);
+    const x87_cert_pair_t r = x87_cert_renorm(s.hi, t.hi);
+    const double err = a.err + fabs(t.lo);
+    return x87_cert_dd_make(r.hi, r.lo, (err + x87_cert_rounding(r.hi, r.lo, err)) * (1.0 + 1.0e-12));
 }
 
 X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_sub_f64(x87_cert_dd_t a, double b)
