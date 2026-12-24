@@ -65,7 +65,6 @@ extern "C" {
 #define X87_CERT_U53_GUARD 1.5e-16
 #define X87_CERT_MIDPOINT_SAFETY (1.0 - 1.0e-7)
 #define X87_CERT_F64_FAST_HALF_ULP 2.7e-17 /* < 2^-55 (~2.7755e-17) */
-#define X87_CERT_F32_FAST_HALF_ULP 2.9e-8  /* < 2^-25 (~2.9802e-8) */
 #define X87_CERT_F64_MIN 1.0e-290
 #define X87_CERT_F64_MAX 1.0e290
 #define X87_CERT_F64_IN_MIN 1.0e-130
@@ -260,8 +259,11 @@ X87_CERT_INLINE bool x87_cert_to_float(double val, double err, float *out)
         *out = f;
         return true;
     }
-    const double dist = fabs(val - (double)f) + err;
-    if (dist < X87_CERT_F32_FAST_HALF_ULP * a) {
+    /* Rounding is monotonic: when both ends give f, so does everything between.
+     * The guard covers the roundings of the ends. Unlike a test against the
+     * smallest half ulp, this one is almost never false. */
+    const double reach = err + 2.0 * X87_CERT_U53_GUARD * a;
+    if ((float)(val - reach) == f && (float)(val + reach) == f) {
         *out = f;
         return true;
     }
