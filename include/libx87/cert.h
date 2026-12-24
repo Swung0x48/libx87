@@ -197,6 +197,15 @@ X87_CERT_INLINE double x87_cert_half_ulp_f32(float f)
     return half_ulp;
 }
 
+/* Whether every value within `err` of |x| + off rounds to |x|, `half` being the
+ * distance from x to its nearest midpoint. Above a power of two the midpoint is
+ * twice as far. */
+X87_CERT_INLINE bool x87_cert_rounds_back(double off, double err, double half, bool is_pow2)
+{
+    const double above = is_pow2 ? 2.0 * half : half;
+    return off + err < above * X87_CERT_MIDPOINT_SAFETY && err - off < half * X87_CERT_MIDPOINT_SAFETY;
+}
+
 /* Certify that store_double(X_x87) == *out when |X_x87 - (hi + lo)| <= err. */
 X87_CERT_INLINE bool x87_cert_to_double(double hi, double lo, double err, double *out)
 {
@@ -220,7 +229,9 @@ X87_CERT_INLINE bool x87_cert_to_double(double hi, double lo, double err, double
         *out = r.hi;
         return true;
     }
-    if (dist < x87_cert_half_ulp_f64(r.hi) * X87_CERT_MIDPOINT_SAFETY) {
+    uint64_t bits;
+    memcpy(&bits, &r.hi, sizeof(bits));
+    if (x87_cert_rounds_back(r.hi < 0.0 ? -r.lo : r.lo, err, x87_cert_half_ulp_f64(r.hi), (bits << 12) == 0u)) {
         *out = r.hi;
         return true;
     }
@@ -254,7 +265,9 @@ X87_CERT_INLINE bool x87_cert_to_float(double val, double err, float *out)
         *out = f;
         return true;
     }
-    if (dist < x87_cert_half_ulp_f32(f) * X87_CERT_MIDPOINT_SAFETY) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    if (x87_cert_rounds_back(a - fabs((double)f), err, x87_cert_half_ulp_f32(f), (bits << 9) == 0u)) {
         *out = f;
         return true;
     }
@@ -379,7 +392,8 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul(x87_cert_dd_t a, x87_cert_dd_t b)
     const double approx_err = fabs(a.lo * b.lo)
                             + (3.0 * X87_CERT_U53_GUARD) * (fabs(p.lo) + fabs(t0) + fabs(t1));
     const double prop_err = a.err * mag_b + b.err * mag_a + a.err * b.err;
-    const double total = (prop_err + approx_err + X87_CERT_U64_GUARD * fabs(r.hi)) * (1.0 + 1.0e-12);
+    const double err = prop_err + approx_err;
+    const double total = (err + x87_cert_rounding(r.hi, r.lo, err)) * (1.0 + 1.0e-12);
     return x87_cert_dd_make(r.hi, r.lo, total);
 }
 
@@ -390,7 +404,8 @@ X87_CERT_INLINE x87_cert_dd_t x87_cert_dd_mul_by_f64(x87_cert_dd_t a, double b)
     const double t = a.lo * b;
     const x87_cert_pair_t r = x87_cert_renorm(p.hi, p.lo + t);
     const double approx_err = (2.0 * X87_CERT_U53_GUARD) * (fabs(p.lo) + fabs(t));
-    const double total = (a.err * fabs(b) + approx_err + X87_CERT_U64_GUARD * fabs(r.hi)) * (1.0 + 1.0e-12);
+    const double err = a.err * fabs(b) + approx_err;
+    const double total = (err + x87_cert_rounding(r.hi, r.lo, err)) * (1.0 + 1.0e-12);
     return x87_cert_dd_make(r.hi, r.lo, total);
 }
 
@@ -405,7 +420,8 @@ static inline x87_cert_dd_t x87_cert_dd_div_f64(x87_cert_dd_t a, double b)
     const x87_cert_pair_t r = x87_cert_renorm(q_hi, q_lo);
     const double inv_b = 1.0 / fabs(b);
     const double approx_err = (2.0 * X87_CERT_U53_GUARD) * ((fabs(rem_hi) + fabs(a.lo)) * inv_b + fabs(q_lo));
-    const double total = (a.err * inv_b + approx_err + X87_CERT_U64_GUARD * fabs(r.hi)) * (1.0 + 1.0e-12);
+    const double err = a.err * inv_b + approx_err;
+    const double total = (err + x87_cert_rounding(r.hi, r.lo, err)) * (1.0 + 1.0e-12);
     return x87_cert_dd_make(r.hi, r.lo, total);
 }
 
@@ -418,7 +434,7 @@ static inline x87_cert_dd_t x87_cert_dd_recip_f64(double b)
     const double q_lo = rem / b;
     const x87_cert_pair_t r = x87_cert_renorm(q_hi, q_lo);
     const double approx_err = (2.0 * X87_CERT_U53_GUARD) * fabs(q_lo);
-    const double total = (approx_err + X87_CERT_U64_GUARD * fabs(r.hi)) * (1.0 + 1.0e-12);
+    const double total = (approx_err + x87_cert_rounding(r.hi, r.lo, approx_err)) * (1.0 + 1.0e-12);
     return x87_cert_dd_make(r.hi, r.lo, total);
 }
 
@@ -440,7 +456,8 @@ static inline bool x87_cert_dd_div_scalar_by_dd(double num, x87_cert_dd_t den, x
     const double prop = (fabs(num) * den.err) * (inv_d * inv_d * 1.15);
     const double approx = (4.0 * X87_CERT_U53_GUARD) * (fabs(q_lo) + fabs(q_hi * den.lo) * inv_d)
                         + fabs(q_lo * den.lo) * inv_d * 2.0;
-    const double total = (prop + approx + X87_CERT_U64_GUARD * fabs(r.hi)) * (1.0 + 1.0e-12);
+    const double err = prop + approx;
+    const double total = (err + x87_cert_rounding(r.hi, r.lo, err)) * (1.0 + 1.0e-12);
     *out = x87_cert_dd_make(r.hi, r.lo, total);
     return true;
 }
@@ -462,7 +479,8 @@ static inline bool x87_cert_dd_sqrt(x87_cert_dd_t a, x87_cert_dd_t *out)
     const double inv_2s = 1.0 / denom;
     const double quad = (fabs(rem) * fabs(rem)) * (inv_2s / a.hi);
     const double approx_err = quad + (2.0 * X87_CERT_U53_GUARD) * ((fabs(rem_hi) + fabs(a.lo)) * inv_2s + fabs(s_lo));
-    const double total = (a.err / (1.5 * s_hi) + approx_err + X87_CERT_U64_GUARD * fabs(r.hi)) * (1.0 + 1.0e-12);
+    const double err = a.err / (1.5 * s_hi) + approx_err;
+    const double total = (err + x87_cert_rounding(r.hi, r.lo, err)) * (1.0 + 1.0e-12);
     *out = x87_cert_dd_make(r.hi, r.lo, total);
     return true;
 }
